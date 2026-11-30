@@ -566,6 +566,25 @@ func TestDiscoverExcludesNonGitAndMissingCWDSpaces(t *testing.T) {
 	}
 }
 
+func TestDiscoverSkipsDeletedWorktreeInSnapshot(t *testing.T) {
+	root := herdrGitRepo(t)
+	deleted := filepath.Join(t.TempDir(), "deleted-worktree")
+	herdrGit(t, root, "worktree", "add", "-b", "deleted-topic", deleted)
+	herdrGit(t, root, "worktree", "remove", deleted)
+	s := Snapshot{
+		Workspaces: []Workspace{herdrWorkspace("stale", deleted), herdrWorkspace("live", root)},
+		Panes: []Pane{
+			{ID: "deleted", WorkspaceID: "stale", CWD: deleted},
+			{ID: "pathless", WorkspaceID: "stale"},
+			{ID: "live", WorkspaceID: "live", CWD: root},
+		},
+	}
+	found, warnings, err := (Discoverer{}).Discover(context.Background(), s, "deleted", "stale", "")
+	if err != nil || len(warnings) != 0 || len(found) != 1 || found[0].Path != root || len(found[0].Links) != 2 {
+		t.Fatalf("discovery with deleted worktree = %+v, %v, %v", found, warnings, err)
+	}
+}
+
 func TestDiscoverNestedCheckoutPopupAndCurrentOrigin(t *testing.T) {
 	root := herdrGitRepo(t)
 	herdrGit(t, root, "remote", "add", "origin", "https://github.com/o/r.git")
@@ -624,7 +643,8 @@ func TestDiscoverWorkspaceFallbackDetachedAndUnusableCheckouts(t *testing.T) {
 }
 
 func TestDiscoverWarningsAndCancellation(t *testing.T) {
-	s := Snapshot{Panes: []Pane{{ID: "a", CWD: "/offline"}, {ID: "b", CWD: "/offline"}}}
+	cwd := t.TempDir()
+	s := Snapshot{Panes: []Pane{{ID: "a", CWD: cwd}, {ID: "b", CWD: cwd}}}
 	var calls int
 	d := Discoverer{Runner: func(context.Context, ...string) (string, error) { calls++; return "", errors.New("permission denied") }}
 	found, warnings, err := d.Discover(context.Background(), s, "a", "", "")
@@ -669,6 +689,7 @@ func TestHerdrJumpValidatesExplicitTargetBeforeExactFocus(t *testing.T) {
 		{name: "wrong checkout root", mutate: func(s *Snapshot, _ *Link) { s.Panes[0].ForegroundCWD = other }, wantError: "changed checkout"},
 		{name: "nested branch switched", mutate: func(_ *Snapshot, l *Link) { l.LocalBranch = "previous-local-branch" }, wantError: "changed branch"},
 		{name: "pane has no cwd", mutate: func(s *Snapshot, _ *Link) { s.Panes[0].ForegroundCWD = ""; s.Panes[0].CWD = "" }, wantError: "has no checkout"},
+		{name: "checkout directory deleted", mutate: func(s *Snapshot, _ *Link) { s.Panes[0].ForegroundCWD = filepath.Join(root, "gone") }, wantError: "checkout no longer exists; refresh the list"},
 		{name: "workspace checkout disappeared", mutate: func(s *Snapshot, l *Link) { l.PaneID = ""; l.TabID = ""; s.Workspaces[0].Worktree = nil }, wantError: "workspace checkout changed"},
 		{name: "workspace wrong root", mutate: func(s *Snapshot, l *Link) { l.PaneID = ""; l.TabID = ""; s.Workspaces[0] = herdrWorkspace("ws", other) }, wantError: "changed checkout"},
 		{name: "missing tab", mutate: func(s *Snapshot, l *Link) { l.PaneID = ""; s.Tabs = nil }, wantError: "tab closed"},

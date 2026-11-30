@@ -204,6 +204,11 @@ func samePath(a, b string) bool {
 	return filepath.Clean(a) == filepath.Clean(b)
 }
 
+func checkoutDirMissing(path string) bool {
+	info, err := os.Stat(path)
+	return errors.Is(err, os.ErrNotExist) || (err == nil && !info.IsDir())
+}
+
 func (h *Herdr) validateCheckout(ctx context.Context, cwd string, link Link) error {
 	if link.Path == "" {
 		return nil
@@ -213,6 +218,9 @@ func (h *Herdr) validateCheckout(ctx context.Context, cwd string, link Link) err
 	}
 	root, err := h.Runner(ctx, "git", "-C", cwd, "rev-parse", "--show-toplevel")
 	if err != nil {
+		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && checkoutDirMissing(cwd) {
+			return errors.New("linked checkout no longer exists; refresh the list")
+		}
 		return err
 	}
 	if !samePath(root, link.Path) {
@@ -624,7 +632,8 @@ func (d Discoverer) Discover(ctx context.Context, s Snapshot, originPane, origin
 				return nil, nil, err
 			}
 			if err != nil {
-				if !strings.Contains(strings.ToLower(err.Error()), "not a git repository") {
+				// Herdr can still report panes and workspaces for a deleted checkout.
+				if !checkoutDirMissing(cwd) && !strings.Contains(strings.ToLower(err.Error()), "not a git repository") {
 					warnings = append(warnings, fmt.Sprintf("checkout %s: %v", cwd, err))
 				}
 			} else {
@@ -639,6 +648,10 @@ func (d Discoverer) Discover(ctx context.Context, s Snapshot, originPane, origin
 						return nil, nil, err
 					}
 					if err != nil {
+						if checkoutDirMissing(root) {
+							byCWD[cwd] = nil
+							continue
+						}
 						warnings = append(warnings, fmt.Sprintf("%s: %v", root, err))
 					}
 					byID[root] = checkout
