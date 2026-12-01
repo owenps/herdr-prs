@@ -7,7 +7,7 @@ import "github.com/owenps/herdr-prs/internal/prs"
 // Rows must already be grouped. Counts always describe the entire filtered group.
 type groupedListLayout struct {
 	groups []listGroup
-	items  []listItem
+	items  []int // group index by item
 }
 
 type listGroup struct {
@@ -15,39 +15,29 @@ type listGroup struct {
 	count int
 }
 
-type listItem struct {
-	group, title int
-}
-
-type listBlock struct {
-	item    int
-	heading bool
-	lines   int // one item row; never a heading without an item
-}
-
 func groupedList(rows []prs.PullRequest) groupedListLayout {
-	l := groupedListLayout{items: make([]listItem, len(rows))}
-	line := 0
+	l := groupedListLayout{items: make([]int, len(rows))}
 	for i, p := range rows {
-		if i == 0 || p.Group() != rows[i-1].Group() {
-			l.groups = append(l.groups, listGroup{name: p.Group()})
-			line++
+		group := p.Group()
+		if len(l.groups) == 0 || l.groups[len(l.groups)-1].name != group {
+			l.groups = append(l.groups, listGroup{name: group})
 		}
-		group := len(l.groups) - 1
-		l.groups[group].count++
-		l.items[i] = listItem{group: group, title: line}
-		line++
+		last := len(l.groups) - 1
+		l.groups[last].count++
+		l.items[i] = last
 	}
 	return l
 }
 
-func (l groupedListLayout) group(item int) listGroup {
-	return l.groups[l.items[item].group]
+func (l groupedListLayout) group(item int) listGroup { return l.groups[l.items[item]] }
+
+func (l groupedListLayout) startsGroup(item int) bool {
+	return item == 0 || l.items[item] != l.items[item-1]
 }
 
-// Height through the selected row, including the first context heading.
+// One line per item and per group through the selected row, both inclusive.
 func (l groupedListLayout) height(top, cursor int) int {
-	return l.items[cursor].title - l.items[top].title + 2
+	return (cursor - top + 1) + (l.items[cursor] - l.items[top] + 1)
 }
 
 func (l groupedListLayout) keepVisible(top, cursor, height int) int {
@@ -69,41 +59,24 @@ func (l groupedListLayout) keepVisible(top, cursor, height int) int {
 	return top
 }
 
-func (l groupedListLayout) window(top, height int) []listBlock {
-	var blocks []listBlock
-	for i := top; i < len(l.items) && height > 0; i++ {
-		heading := height > 0 && (i == top || l.items[i].group != l.items[i-1].group)
-		// For a tiny viewport omit headings entirely. For larger viewports,
-		// reserve at least a title after any heading, or stop before the group.
-		if i == top && height < 2 {
-			heading = false
-		}
-		if heading {
-			if height < 2 {
-				break
-			}
-			height--
-		}
-		lines := 1
-		blocks = append(blocks, listBlock{item: i, heading: heading, lines: lines})
-		height -= lines
+// end is exclusive: do not show a heading unless its first row also fits.
+func (l groupedListLayout) end(top, height int) int {
+	if height == 1 {
+		return min(top+1, len(l.items))
 	}
-	return blocks
+	end := top
+	for end < len(l.items) && l.height(top, end) <= height {
+		end++
+	}
+	return end
 }
 
 func (l groupedListLayout) page(cursor, direction, height int) int {
 	if len(l.items) == 0 || height < 2 {
 		return cursor + direction
 	}
-	count := 0
 	if direction > 0 {
-		for _, block := range l.window(cursor, height) {
-			if block.lines == 1 {
-				count++
-			}
-		}
-	} else {
-		count = cursor - l.keepVisible(0, cursor, height) + 1
+		return l.end(cursor, height)
 	}
-	return cursor + direction*max(1, count)
+	return l.keepVisible(0, cursor, height) - 1
 }

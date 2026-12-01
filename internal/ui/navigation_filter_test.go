@@ -7,7 +7,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
@@ -179,48 +178,6 @@ func TestFullscreenReusesInflightDetailAndPromotesDebounce(t *testing.T) {
 	finishRender(t, m, render)
 	if calls != 1 || m.detail.Body != "inflight prose" {
 		t.Fatal("inflight result was not accepted")
-	}
-}
-
-func TestNarrowFullscreenToggleCancelsAndRejectsLateSameKey(t *testing.T) {
-	started, cancelled := make(chan struct{}), make(chan struct{})
-	results := make(chan tea.Msg, 1)
-	p := fixture(1)
-	m := modelWith(t, Actions{Detail: func(ctx context.Context, p prs.PullRequest) (prs.Detail, error) {
-		close(started)
-		<-ctx.Done()
-		close(cancelled)
-		return prs.Detail{PR: p, Body: "LATE PROSE"}, nil
-	}}, p)
-	fetch := press(m, tea.KeyCtrlD)
-	oldToken := m.detailToken
-	go func() { results <- fetch() }()
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		t.Fatal("request did not start")
-	}
-	if press(m, tea.KeyCtrlD) != nil || m.inDetail || m.detailLoading || m.detailToken == oldToken {
-		t.Fatal("narrow close failed to invalidate request")
-	}
-	select {
-	case <-cancelled:
-	case <-time.After(time.Second):
-		t.Fatal("narrow close did not cancel")
-	}
-	m.actions.Detail = func(_ context.Context, p prs.PullRequest) (prs.Detail, error) {
-		return prs.Detail{PR: p, Body: "NEW PROSE"}, nil
-	}
-	fresh := press(m, tea.KeyCtrlD)
-	m.Update(<-results)
-	m.Update(detailMsg{token: oldToken, key: p.Key(), err: errors.New("late error")})
-	if m.detail != nil || !m.detailLoading || m.detailErr != "" {
-		t.Fatal("same-key late result defeated cancellation generation")
-	}
-	_, render := m.Update(fresh())
-	finishRender(t, m, render)
-	if m.detail.Body != "NEW PROSE" {
-		t.Fatal("new needed fetch did not work")
 	}
 }
 

@@ -88,15 +88,13 @@ func listRowLayout(rows []prs.PullRequest, width int, now time.Time) rowLayout {
 		branch = max(branch, min(24, ansi.StringWidth(singleLine(p.Branch))))
 	}
 	// Keep twenty title cells when possible. On tiny viewports title alone wins.
-	budget := max(0, width-2-l.iconWidth-min(20, max(0, width-2-l.iconWidth)))
+	budget := max(0, width-2-l.iconWidth-20)
 	// Shrink repository first, then status and age; drop only as a last resort.
 	for _, field := range []struct {
 		width *int
 		floor int
 	}{{&l.repo, 8}, {&l.status, 7}, {&l.age, 3}} {
-		for l.metadataWidth() > budget && *field.width > field.floor {
-			*field.width = *field.width - 1
-		}
+		*field.width -= min(max(0, l.metadataWidth()-budget), max(0, *field.width-field.floor))
 	}
 	for _, field := range []*int{&l.repo, &l.status, &l.age} {
 		if l.metadataWidth() > budget {

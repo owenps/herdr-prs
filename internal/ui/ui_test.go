@@ -43,17 +43,24 @@ func typeQuery(m *Model, s string) { m.Update(tea.KeyMsg{Type: tea.KeyRunes, Run
 func chosen(m *Model) int          { p, _ := m.selected(); return p.Number }
 func plain(m *Model) string        { return ansi.Strip(m.View()) }
 
-// Retained shared fixture; styling/clock tests also use its cached preview.
-func renderedPreview(t *testing.T) (*Model, prs.Detail) {
+func useColorProfile(t *testing.T, profile termenv.Profile) {
 	t.Helper()
 	old := lipgloss.ColorProfile()
-	lipgloss.SetColorProfile(termenv.TrueColor)
+	lipgloss.SetColorProfile(profile)
 	t.Cleanup(func() { lipgloss.SetColorProfile(old) })
-	p := fixture(1)
-	m := wideModel(t, Actions{}, p, fixture(2))
+}
+
+func styledDetail() prs.Detail {
+	return prs.Detail{PR: fixture(1), Body: "# Old styled heading\n\n" + strings.Repeat("paragraph\n\n", 25)}
+}
+
+func renderedPreview(t *testing.T) (*Model, prs.Detail) {
+	t.Helper()
+	useColorProfile(t, termenv.TrueColor)
+	d := styledDetail()
+	m := wideModel(t, Actions{}, d.PR, fixture(2))
 	m.markdownProfile = termenv.TrueColor
-	d := prs.Detail{PR: p, Body: "# Old styled heading\n\n" + strings.Repeat("paragraph\n\n", 25)}
-	finishRender(t, m, m.applyDetail(p.Key(), prs.DetailUpdate{Detail: d, Cached: true}))
+	finishRender(t, m, m.applyDetail(d.PR.Key(), prs.DetailUpdate{Detail: d, Cached: true}))
 	return m, d
 }
 
@@ -134,51 +141,65 @@ func TestRefreshFailureRetainsSelectionAndIgnoresOldLoad(t *testing.T) {
 	}
 }
 
-func TestDetailRaceCancelBackAndNextRow(t *testing.T) {
-	m := modelWith(t, Actions{Detail: func(ctx context.Context, p prs.PullRequest) (prs.Detail, error) {
-		return prs.Detail{PR: p, Body: p.Title}, nil
-	}}, fixture(1), fixture(2))
-	old := press(m, tea.KeyCtrlD)
-	oldToken := m.detailToken
-	press(m, tea.KeyEsc)
-	press(m, tea.KeyDown)
-	fresh := press(m, tea.KeyEnter)
-	m.Update(fresh())
-	m.Update(old())
-	m.Update(detailMsg{token: oldToken, key: fixture(1).Key(), err: errors.New("late failure")})
-	if m.detail == nil || m.detail.PR.Number != 2 || m.detailErr != "" || m.err != "" {
-		t.Fatal("late details replaced next row or surfaced a stale error")
-	}
-	press(m, tea.KeyEsc)
-	if m.inDetail || chosen(m) != 2 || m.quitting {
-		t.Fatal("Esc detail didn't restore list selection")
-	}
-}
+func TestNarrowFullscreenCancelsAndRejectsLateDetail(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		back, enter tea.KeyType
+		wantPR      int
+	}{
+		{"escape-then-next-row", tea.KeyEsc, tea.KeyEnter, 2},
+		{"toggle-then-same-row", tea.KeyCtrlD, tea.KeyCtrlD, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			started, cancelled := make(chan struct{}), make(chan struct{})
+			m := modelWith(t, Actions{Detail: func(ctx context.Context, p prs.PullRequest) (prs.Detail, error) {
+				close(started)
+				<-ctx.Done()
+				close(cancelled)
+				if tc.back == tea.KeyEsc {
+					return prs.Detail{}, ctx.Err()
+				}
+				return prs.Detail{PR: p, Body: "LATE PROSE"}, nil
+			}}, fixture(1), fixture(2))
+			h := runStreamCommands(t, m)
+			h.start(press(m, tea.KeyCtrlD))
+			oldToken := m.detailToken
+			receive(t, started, "fullscreen request did not start")
+			if press(m, tc.back) != nil || m.inDetail || m.detailLoading || m.detailToken == oldToken {
+				t.Fatal("back did not invalidate fullscreen request")
+			}
+			receive(t, cancelled, "back did not cancel request")
+			late := receive(t, h.messages, "cancelled request did not return")
+			m.Update(late)
+			if m.detail != nil || m.err != "" || m.detailErr != "" {
+				t.Fatal("cancelled detail changed list state")
+			}
 
-func TestBlockingDetailIsCancelledWithoutWaiting(t *testing.T) {
-	started := make(chan struct{})
-	results := make(chan tea.Msg, 1)
-	m := modelWith(t, Actions{Detail: func(ctx context.Context, p prs.PullRequest) (prs.Detail, error) {
-		close(started)
-		<-ctx.Done()
-		return prs.Detail{}, ctx.Err()
-	}}, fixture(1))
-	cmd := press(m, tea.KeyCtrlD)
-	go func() { results <- cmd() }()
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		t.Fatal("command didn't start")
-	}
-	press(m, tea.KeyEsc)
-	select {
-	case msg := <-results:
-		m.Update(msg)
-	case <-time.After(time.Second):
-		t.Fatal("detail context not cancelled on back")
-	}
-	if m.inDetail || m.err != "" {
-		t.Fatal("cancelled detail surfaced an error")
+			if tc.wantPR == 2 {
+				press(m, tea.KeyDown)
+			}
+			m.actions.Detail = func(_ context.Context, p prs.PullRequest) (prs.Detail, error) {
+				return prs.Detail{PR: p, Body: "NEW PROSE"}, nil
+			}
+			fresh := press(m, tc.enter)
+			oldError := detailMsg{token: oldToken, key: fixture(1).Key(), err: errors.New("late failure")}
+			m.Update(late)
+			m.Update(oldError)
+			if m.detail != nil || !m.detailLoading || m.detailErr != "" {
+				t.Fatal("late detail interrupted replacement request")
+			}
+			_, render := m.Update(fresh())
+			finishRender(t, m, render)
+			m.Update(late)
+			m.Update(oldError)
+			if m.detail == nil || m.detail.PR.Number != tc.wantPR || m.detail.Body != "NEW PROSE" || m.detailErr != "" || m.err != "" {
+				t.Fatal("late detail replaced fresh content or surfaced a stale error")
+			}
+			press(m, tea.KeyEsc)
+			if m.inDetail || chosen(m) != tc.wantPR || m.quitting {
+				t.Fatal("Esc detail didn't restore list selection")
+			}
+		})
 	}
 }
 
@@ -475,19 +496,9 @@ func TestParentCancellationPropagatesToRunningCommands(t *testing.T) {
 	t.Cleanup(m.cancel)
 	cmd := m.load(false)
 	go func() { results <- cmd() }()
-	var request context.Context
-	select {
-	case request = <-started:
-	case <-time.After(time.Second):
-		t.Fatal("load callback never ran")
-	}
+	request := receive(t, started, "load callback never ran")
 	cancel()
-	select {
-	case msg := <-results:
-		m.Update(msg)
-	case <-time.After(time.Second):
-		t.Fatal("parent cancellation did not unblock load")
-	}
+	m.Update(receive(t, results, "parent cancellation did not unblock load"))
 	if request.Err() != context.Canceled || m.loading || m.ctx.Err() != context.Canceled {
 		t.Fatal("parent cancellation failed to reach running command/model")
 	}

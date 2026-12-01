@@ -20,9 +20,6 @@ func TestLocalFirstSeenPersistsAcrossReopenAndRefresh(t *testing.T) {
 	load := func(app *CachedApp, force bool) {
 		t.Helper()
 		updates := cacheLoad(t, app, force)
-		if len(updates) == 0 {
-			t.Fatal("no updates")
-		}
 		for _, u := range updates {
 			if len(u.Catalog.PRs) != 1 || !u.Catalog.PRs[0].IsLocal() {
 				t.Fatal(u)
@@ -35,8 +32,7 @@ func TestLocalFirstSeenPersistsAcrossReopenAndRefresh(t *testing.T) {
 	}
 	load(a, false)
 	*now = now.Add(10 * 24 * time.Hour) // Observation age survives snapshot retention.
-	b := NewCachedApp(a.App)
-	b.CacheDir, b.Now = a.CacheDir, a.Now
+	b := reopenCache(a)
 	b.ScopeProvider = func(context.Context, GitHub) (string, error) { return "another-account", nil }
 	load(b, false)
 	load(b, true)
@@ -68,10 +64,7 @@ func TestLocalFirstSeenPersistsAcrossReopenAndRefresh(t *testing.T) {
 
 func TestLocalFirstSeenPathBranchIdentityAndEligibility(t *testing.T) {
 	root := t.TempDir()
-	alias := filepath.Join(t.TempDir(), "alias")
-	if err := os.Symlink(root, alias); err != nil {
-		t.Fatal(err)
-	}
+	alias := testPathAlias(t, root)
 	g := &cacheGitHub{catalogGitHub: &catalogGitHub{}}
 	a, now := cacheFixture(t, g)
 	c := Checkout{Path: root, LocalBranch: "Task", Links: []Link{{PaneID: "a"}}}
@@ -226,8 +219,8 @@ func TestLocalObservationConcurrentPublication(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				b := NewCachedApp(a.App)
-				b.CacheDir, b.Now = a.CacheDir, func() time.Time { return instant }
+				b := reopenCache(a)
+				b.Now = func() time.Time { return instant }
 				observed, bad := b.observeCheckouts(context.Background(), []Checkout{c})
 				if bad || observed[0].LocalTiming == nil {
 					t.Error("concurrent publication failed", observed, bad)

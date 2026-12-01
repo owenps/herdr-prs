@@ -249,11 +249,7 @@ func (m *Model) clearDetail() {
 	m.detail, m.detailKey, m.detailErr = nil, "", ""
 	m.detailStale, m.detailTop = false, 0
 	m.frontLines, m.frameLines = nil, nil
-	for key, cancel := range m.renderPending {
-		cancel()
-		delete(m.renderPending, key)
-	}
-	m.renderEpoch++
+	m.cancelRenders()
 	m.detailVersion = prVersion{}
 	m.forceDetail = false
 }
@@ -363,48 +359,41 @@ func (m *Model) editQuery(query string) tea.Cmd {
 }
 
 func (m *Model) fetchDetail(p prs.PullRequest) tea.Cmd {
-	return m.fetchDetailForce(p, m.forceDetail)
-}
-
-func (m *Model) fetchDetailForce(p prs.PullRequest, force bool) tea.Cmd {
 	m.invalidateDetail()
-	if m.detail != nil && m.detail.PR.Key() != p.Key() {
+	v := version(p)
+	if m.detail != nil && m.detail.PR.Key() != v.key {
 		m.detail = nil
 	}
-	m.detailStale = m.detail != nil
-	m.detailKey = p.Key()
-	m.detailVersion = version(p)
-	m.forceDetail = force
-	m.detailLoading = true
-	m.detailErr = ""
+	m.detailKey, m.detailVersion = v.key, v
+	m.detailStale, m.detailLoading, m.detailErr = m.detail != nil, true, ""
+	p = clonePullRequest(p)
 	if p.IsLocal() {
 		m.detailLoading, m.detailStale, m.forceDetail = false, false, false
-		m.detail = &prs.Detail{PR: cloneRenderDetail(prs.Detail{PR: p}).PR}
+		m.detail = &prs.Detail{PR: p}
 		return m.renderDetail()
 	}
-	token := m.detailToken
+	token, key, force := m.detailToken, v.key, m.forceDetail
 	ctx, cancel := context.WithCancel(m.ctx)
 	m.detailCancel = cancel
-	p = cloneRenderDetail(prs.Detail{PR: p}).PR
 	if fn := m.actions.DetailStream; fn != nil {
 		return streamCommand(ctx, cancel, func(emit func(tea.Msg)) error {
 			return fn(ctx, p, force, func(update prs.DetailUpdate) {
 				update.Detail = cloneRenderDetail(update.Detail)
-				emit(detailUpdateMsg{token, p.Key(), update})
+				emit(detailUpdateMsg{token, key, update})
 			})
-		}, func(err error) tea.Msg { return detailMsg{token: token, key: p.Key(), err: err, completeOnly: true} })
+		}, func(err error) tea.Msg { return detailMsg{token: token, key: key, err: err, completeOnly: true} })
 	}
 	fn := m.actions.Detail
 	return func() tea.Msg {
 		defer cancel()
 		if err := ctx.Err(); err != nil {
-			return detailMsg{token: token, key: p.Key(), err: err}
+			return detailMsg{token: token, key: key, err: err}
 		}
 		if fn == nil {
-			return detailMsg{token: token, key: p.Key(), err: fmt.Errorf("details unavailable")}
+			return detailMsg{token: token, key: key, err: fmt.Errorf("details unavailable")}
 		}
 		detail, err := fn(ctx, p)
-		return detailMsg{token: token, key: p.Key(), detail: detail, err: err}
+		return detailMsg{token: token, key: key, detail: detail, err: err}
 	}
 }
 
@@ -430,21 +419,17 @@ func (m *Model) act(p prs.PullRequest, jump bool) tea.Cmd {
 	jumpFn, openFn := m.actions.Jump, m.actions.OpenURL
 	return func() tea.Msg {
 		defer cancel()
-		if err := ctx.Err(); err != nil {
-			return actionMsg{token: token, jump: jump, err: err}
-		}
-		var err error
-		if jump {
-			if !linked || jumpFn == nil {
-				err = fmt.Errorf("jump unavailable")
-			} else {
+		err := ctx.Err()
+		if err == nil {
+			switch {
+			case jump && linked && jumpFn != nil:
 				err = jumpFn(ctx, link)
-			}
-		} else {
-			if p.URL == "" || openFn == nil {
-				err = fmt.Errorf("browser unavailable")
-			} else {
+			case jump:
+				err = fmt.Errorf("jump unavailable")
+			case openFn != nil:
 				err = openFn(ctx, p.URL)
+			default:
+				err = fmt.Errorf("browser unavailable")
 			}
 		}
 		return actionMsg{token: token, jump: jump, err: err}
@@ -519,8 +504,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		delete(m.renderPending, msg.key)
 		m.renderedDetails[msg.key] = msg.lines
 		if m.detail != nil && msg.key == m.renderKey(m.detailWidth()) {
-			m.frontKey, m.frontLines = msg.key, msg.lines
-			m.frameLines = nil
+			m.frameLines = nil // clampDetail promotes the completed content.
 		}
 		m.clampDetail()
 	case previewMsg:
@@ -528,7 +512,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.token != m.detailToken || msg.key != m.detailKey || !ok || p.Key() != msg.key || !m.split() {
 			return m, nil
 		}
-		return m, m.fetchDetailForce(p, msg.force || m.forceDetail)
+		m.forceDetail = m.forceDetail || msg.force
+		return m, m.fetchDetail(p)
 	case loadMsg:
 		if msg.token != m.loadToken {
 			return m, nil
@@ -1006,11 +991,12 @@ func (m *Model) View() string {
 }
 
 func (m *Model) paneBody(width int, details bool) []string {
-	var body []string
+	height := m.contentHeight()
+	body := make([]string, 0, height)
 	if details {
 		all := m.detailLinesWidth(width)
-		top := min(m.detailTop, max(0, len(all)-m.contentHeight()))
-		body = append(body, all[top:min(len(all), top+m.contentHeight())]...)
+		top := min(m.detailTop, max(0, len(all)-height))
+		body = append(body, all[top:min(len(all), top+height)]...)
 	} else if len(m.rows) == 0 {
 		message := "No matching items"
 		if m.loading {
@@ -1022,17 +1008,13 @@ func (m *Model) paneBody(width int, details bool) []string {
 	} else {
 		layout := groupedList(m.rows)
 		columns := listRowLayout(m.rows, width, m.clock)
-		for _, block := range layout.window(m.top, m.contentHeight()) {
-			i := block.item
-			if block.heading {
-				group := layout.group(i)
-				body = append(body, groupHeading(group, width))
+		end := layout.end(m.top, height)
+		for i := m.top; i < end; i++ {
+			if height > 1 && (i == m.top || layout.startsGroup(i)) {
+				body = append(body, groupHeading(layout.group(i), width))
 			}
 			body = append(body, columns.render(m.rows[i], m.clock, i == m.cursor))
 		}
 	}
-	for len(body) < m.contentHeight() {
-		body = append(body, "")
-	}
-	return body
+	return body[:height]
 }

@@ -246,8 +246,7 @@ func TestGroupedResizeBackfillsWholeTail(t *testing.T) {
 					t.Fatalf("wrong tail start: count=%d top=%d", count, m.top)
 				}
 				assertListSelection(t, m)
-				blocks := layout.window(m.top, height)
-				if blocks[len(blocks)-1].item != m.cursor || blocks[len(blocks)-1].lines != 1 {
+				if layout.end(m.top, height) != m.cursor+1 {
 					t.Fatal("expanded viewport lost selected row")
 				}
 				body := m.paneBody(80, false)

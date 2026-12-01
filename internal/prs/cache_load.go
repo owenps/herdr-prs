@@ -40,8 +40,7 @@ func (a *CachedApp) Load(ctx context.Context, force bool, emit func(CatalogUpdat
 		return err
 	}
 	mineRecord, haveMine := a.readCache(scope, "mine")
-	mine := mineRecord.PRs
-	mineStale := haveMine && (force || !mineRecord.fresh(a.now()) || missingGroupTimings(mine))
+	mineStale := haveMine && (force || !mineRecord.fresh(a.now()) || missingGroupTimings(mineRecord.PRs))
 	results := make(map[string]branchResult, len(queries))
 	stale := make(map[string]bool, len(queries))
 	branchWarnings := make(map[string][]string, len(queries))
@@ -72,7 +71,7 @@ func (a *CachedApp) Load(ctx context.Context, force bool, emit func(CatalogUpdat
 			allWarnings = append(allWarnings, branchWarnings[q.key()]...)
 		}
 		allWarnings = append(allWarnings, github.Warnings()...)
-		catalog := assembleCatalog(mine, mineRecord.SavedAt, checkouts, queries, results, allWarnings)
+		catalog := assembleCatalog(mineRecord.PRs, mineRecord.SavedAt, checkouts, queries, results, allWarnings)
 		if ctx.Err() == nil {
 			emit(CatalogUpdate{Catalog: catalog, Cached: cached})
 		}
@@ -98,7 +97,7 @@ func (a *CachedApp) Load(ctx context.Context, force bool, emit func(CatalogUpdat
 			results[q.key()] = result
 			stale[q.key()] = false
 			branchWarnings[q.key()] = github.Warnings()
-			persist(cacheRecord{Key: "branch:" + q.key(), SavedAt: result.observedAt, PRs: result.prs, Warnings: github.Warnings()})
+			persist(cacheRecord{Key: "branch:" + q.key(), SavedAt: result.observedAt, PRs: result.prs, Warnings: branchWarnings[q.key()]})
 		}
 		publish()
 	})
@@ -117,8 +116,7 @@ func (a *CachedApp) Load(ctx context.Context, force bool, emit func(CatalogUpdat
 			warnings = append(warnings, fmt.Sprintf("Authored PRs unavailable: %v", err))
 		} else {
 			available, mineStale = true, false
-			mine = remotePRs(fresh)
-			mineRecord = cacheRecord{Key: "mine", SavedAt: observedAt, PRs: mine, Warnings: github.Warnings()}
+			mineRecord = cacheRecord{Key: "mine", SavedAt: observedAt, PRs: remotePRs(fresh), Warnings: github.Warnings()}
 			persist(mineRecord)
 		}
 		publish()
@@ -184,9 +182,7 @@ func (a *CachedApp) Detail(ctx context.Context, p PullRequest, force bool, emit 
 		}
 		return err
 	}
-	stored := detail
-	stored.PR.Links = nil
-	if err := a.writeCache(ctx, scope, cacheRecord{Key: key, SavedAt: a.now(), Detail: &stored}); err != nil && ctx.Err() == nil {
+	if err := a.writeCache(ctx, scope, cacheRecord{Key: key, SavedAt: a.now(), Detail: &detail}); err != nil && ctx.Err() == nil {
 		detail.Warnings = append(append([]string(nil), detail.Warnings...), "Persistent cache unavailable")
 	}
 	publish(detail, false, false)

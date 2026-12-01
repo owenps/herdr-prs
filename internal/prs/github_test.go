@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -112,14 +113,25 @@ func ghTestQueued(t *testing.T, data ...any) (*GitHubClient, *[]ghTestRequest) {
 	})
 	return client, &requests
 }
+func ghTestQueuedMine(t *testing.T, pages ...any) (*GitHubClient, *[]ghTestRequest) {
+	t.Helper()
+	return ghTestQueued(t, append([]any{ghTestObject{"viewer": ghTestObject{"login": "me"}}}, pages...)...)
+}
+
 func ghTestPR(t *testing.T, node ghTestObject) (PullRequest, *GitHubClient) {
 	t.Helper()
-	client, _ := ghTestQueued(t, ghTestBranch(node))
-	prs, err := client.ForBranch(context.Background(), "o/r", "topic")
-	if err != nil || len(prs) != 1 {
-		t.Fatalf("branch result: %v, count %d", err, len(prs))
-	}
+	prs, client := ghTestPRs(t, node)
 	return prs[0], client
+}
+
+func ghTestPRs(t *testing.T, nodes ...any) ([]PullRequest, *GitHubClient) {
+	t.Helper()
+	client, _ := ghTestQueued(t, ghTestBranch(nodes...))
+	prs, err := client.ForBranch(context.Background(), "o/r", "topic")
+	if err != nil || len(prs) != len(nodes) {
+		t.Fatalf("branch result: %v, count %d, want %d", err, len(prs), len(nodes))
+	}
+	return prs, client
 }
 func ghTestWarning(warnings []string, text string) bool {
 	for _, warning := range warnings {
@@ -230,7 +242,7 @@ func TestGitHubMinePaginationAndDeduplication(t *testing.T) {
 	node["timelineItems"] = ghTestObject{"nodes": []any{ghTestObject{"__typename": "ReadyForReviewEvent", "createdAt": "2025-01-03T03:04:05Z"}}, "totalCount": 36, "pageInfo": ghTestObject{"hasPreviousPage": true, "hasNextPage": false}}
 	duplicate := ghTestNode(1)
 	duplicate["repository"] = ghTestObject{"nameWithOwner": "O/R"}
-	client, requests := ghTestQueued(t, ghTestObject{"viewer": ghTestObject{"login": "me"}},
+	client, requests := ghTestQueuedMine(t,
 		ghTestSearch([]any{node}, true, "cursor-1", 2),
 		ghTestSearch([]any{duplicate, ghTestNode(2), closed}, false, nil, 2))
 	var calls atomic.Int32
@@ -261,15 +273,15 @@ func TestGitHubMissingLifecycleState(t *testing.T) {
 }
 
 func TestGitHubMineSearchLimit(t *testing.T) {
-	data := []any{ghTestObject{"viewer": ghTestObject{"login": "me"}}}
+	var pages []any
 	for page := 0; page < 10; page++ {
 		nodes := make([]any, 100)
 		for i := range nodes {
 			nodes[i] = ghTestNode(page*100 + i + 1)
 		}
-		data = append(data, ghTestSearch(nodes, true, fmt.Sprintf("cursor-%d", page), 1001))
+		pages = append(pages, ghTestSearch(nodes, true, fmt.Sprintf("cursor-%d", page), 1001))
 	}
-	client, requests := ghTestQueued(t, data...)
+	client, requests := ghTestQueuedMine(t, pages...)
 	prs, err := client.Mine(context.Background())
 	if err != nil || len(prs) != 1000 || len(*requests) != 11 {
 		t.Fatalf("search cap: %v count %d calls %d", err, len(prs), len(*requests))
@@ -284,36 +296,28 @@ func TestGitHubMineSearchLimit(t *testing.T) {
 	}
 }
 
-func TestGitHubMineBrokenPagination(t *testing.T) {
-	for _, test := range []struct {
-		name   string
-		nodes  []any
-		more   any
-		cursor any
+func TestGitHubMinePaginationStopsAtMissingOrRepeatedCursors(t *testing.T) {
+	first, second := []any{ghTestNode(1)}, []any{ghTestNode(2)}
+	for _, tc := range []struct {
+		name  string
+		pages []any
+		rows  int
+		warn  bool
 	}{
-		{"null cursor", []any{ghTestNode(1)}, true, nil},
-		{"unknown page", []any{ghTestNode(1)}, nil, "next"},
-		{"empty page", []any{}, true, "next"},
+		{"null cursor", []any{ghTestSearch(first, true, nil, 2)}, 1, true},
+		{"unknown page", []any{ghTestSearch(first, nil, "next", 2)}, 1, true},
+		{"empty incomplete page", []any{ghTestSearch([]any{}, true, "next", 2)}, 0, true},
+		{"repeated cursor", []any{ghTestSearch(first, true, "same", 3), ghTestSearch(second, true, "same", 3)}, 2, true},
+		{"empty complete page", []any{ghTestSearch([]any{}, false, nil, 0)}, 0, false},
 	} {
-		t.Run(test.name, func(t *testing.T) {
-			client, requests := ghTestQueued(t, ghTestObject{"viewer": ghTestObject{"login": "me"}}, ghTestSearch(test.nodes, test.more, test.cursor, 2))
-			if _, err := client.Mine(context.Background()); err != nil {
-				t.Fatal(err)
-			}
-			if len(*requests) != 2 || !ghTestWarning(client.Warnings(), "pagination") {
-				t.Fatal("unbounded/incomplete pagination")
+		t.Run(tc.name, func(t *testing.T) {
+			client, requests := ghTestQueuedMine(t, tc.pages...)
+			prs, err := client.Mine(context.Background())
+			warnings := client.Warnings()
+			if err != nil || len(prs) != tc.rows || len(*requests) != 1+len(tc.pages) || ghTestWarning(warnings, "pagination") != tc.warn || !tc.warn && len(warnings) != 0 {
+				t.Fatalf("pagination: %d requests, %d PRs, warnings %v, error %v", len(*requests), len(prs), warnings, err)
 			}
 		})
-	}
-	client, requests := ghTestQueued(t, ghTestObject{"viewer": ghTestObject{"login": "me"}},
-		ghTestSearch([]any{ghTestNode(1)}, true, "same", 3), ghTestSearch([]any{ghTestNode(2)}, true, "same", 3))
-	prs, err := client.Mine(context.Background())
-	if err != nil || len(prs) != 2 || len(*requests) != 3 || !ghTestWarning(client.Warnings(), "pagination") {
-		t.Fatal("repeated cursor not bounded")
-	}
-	client, _ = ghTestQueued(t, ghTestObject{"viewer": ghTestObject{"login": "me"}}, ghTestSearch([]any{}, false, nil, 0))
-	if prs, err := client.Mine(context.Background()); err != nil || len(prs) != 0 || len(client.Warnings()) != 0 {
-		t.Fatal("empty mine is an error")
 	}
 }
 
@@ -353,20 +357,6 @@ func TestGitHubFeedbackAndDefaults(t *testing.T) {
 			pr, _ := ghTestPR(t, node)
 			if pr.Status() == "ready" {
 				t.Fatal("missing data produced ready")
-			}
-		})
-	}
-	for i, value := range []any{nil, ghTestObject{}, ghTestObject{"nodes": nil}, ghTestObject{"nodes": []any{}}, ghTestConnection(nil),
-		ghTestObject{"nodes": []any{}, "pageInfo": ghTestObject{"hasNextPage": false}},
-		ghTestObject{"nodes": []any{}, "totalCount": nil, "pageInfo": ghTestObject{"hasNextPage": false}},
-		ghTestObject{"nodes": []any{}, "totalCount": false, "pageInfo": ghTestObject{"hasNextPage": false}},
-		ghTestConnection(ghTestObject{"isResolved": nil}), ghTestConnection(ghTestObject{"isResolved": "true"})} {
-		t.Run(fmt.Sprintf("incomplete %d", i), func(t *testing.T) {
-			node := ghTestNode(1)
-			node["reviewThreads"] = value
-			pr, client := ghTestPR(t, node)
-			if pr.FeedbackComplete || pr.Status() == "ready" || !ghTestWarning(client.Warnings(), "review feedback") {
-				t.Fatal("incomplete feedback accepted")
 			}
 		})
 	}
@@ -419,85 +409,101 @@ func TestGitHubChecksNormalizationAndStatuses(t *testing.T) {
 }
 
 func TestGitHubNullRollupVersusMissingAndStale(t *testing.T) {
-	node := ghTestNode(1)
-	node["reviewDecision"] = nil
-	ghTestCommit(node)["statusCheckRollup"] = nil
-	pr, client := ghTestPR(t, node)
-	if len(pr.Checks) != 0 || !pr.ChecksComplete || pr.Status() != "ready" || len(client.Warnings()) != 0 {
-		t.Fatal("explicit null rollup/decision is not missing")
-	}
-	for i, commits := range []any{nil, ghTestObject{}, ghTestObject{"nodes": nil}, ghTestObject{"nodes": []any{}}, ghTestObject{"nodes": []any{nil}},
+	ready, stale := ghTestNode(1), ghTestNode(2)
+	ready["reviewDecision"], ghTestCommit(ready)["statusCheckRollup"] = nil, nil
+	ghTestCommit(stale)["oid"] = "stale" // Successful checks belong to another commit.
+	nodes := []any{ready, stale}
+	for _, commits := range []any{nil, ghTestObject{}, ghTestObject{"nodes": nil}, ghTestObject{"nodes": []any{}}, ghTestObject{"nodes": []any{nil}},
 		ghTestObject{"nodes": []any{ghTestObject{"commit": nil}}},
 		ghTestObject{"nodes": []any{ghTestObject{"commit": ghTestObject{"oid": "abc"}}}},
 		ghTestObject{"nodes": []any{ghTestObject{"commit": ghTestObject{"oid": "stale", "statusCheckRollup": nil}}}},
 	} {
-		t.Run(fmt.Sprint(i), func(t *testing.T) {
-			node := ghTestNode(1)
-			node["commits"] = commits
-			pr, client := ghTestPR(t, node)
-			if pr.ChecksComplete || len(pr.Checks) != 0 || pr.Status() == "ready" || !ghTestWarning(client.Warnings(), "checks incomplete") {
-				t.Fatal("missing/stale checks accepted")
-			}
-		})
+		node := ghTestNode(len(nodes) + 1)
+		node["commits"] = commits
+		nodes = append(nodes, node)
 	}
-	node = ghTestNode(1)
-	ghTestCommit(node)["oid"] = "stale"
-	pr, _ = ghTestPR(t, node)
-	if len(pr.Checks) != 0 || pr.ChecksComplete {
-		t.Fatal("stale successful checks retained")
+	prs, client := ghTestPRs(t, nodes...)
+	warnings := client.Warnings()
+	pr := prs[0]
+	if pr.Number != 1 || len(pr.Checks) != 0 || !pr.ChecksComplete || pr.Status() != "ready" || ghTestWarning(warnings, pr.Key()+":") {
+		t.Fatal("explicit null rollup/decision is not missing", pr)
+	}
+	if len(warnings) != len(nodes)-1 {
+		t.Errorf("warnings should only describe missing/stale checks: %v", warnings)
+	}
+	for i, pr := range prs[1:] {
+		if pr.Number != i+2 || pr.ChecksComplete || len(pr.Checks) != 0 || pr.Status() == "ready" || !ghTestWarning(warnings, pr.Key()+": checks incomplete") {
+			t.Fatalf("missing/stale checks accepted: input %+v, got %+v", nodes[i+1], pr)
+		}
 	}
 }
 
-func TestGitHubIncompleteCheckContexts(t *testing.T) {
-	missingConclusion := ghTestCheck()
+func TestGitHubIncompleteFeedbackAndChecks(t *testing.T) {
+	page := ghTestObject{"hasNextPage": false}
+	common := map[string]any{
+		"null connection": nil, "missing nodes": ghTestObject{},
+		"null nodes": ghTestObject{"nodes": nil}, "null node": ghTestConnection(nil),
+		"missing count": ghTestObject{"nodes": []any{}, "pageInfo": page},
+		"null count":    ghTestObject{"nodes": []any{}, "totalCount": nil, "pageInfo": page},
+	}
+	missingConclusion, missingName, resolved := ghTestCheck(), ghTestCheck(), ghTestThread()
 	delete(missingConclusion, "conclusion")
-	missingName := ghTestCheck()
 	delete(missingName, "name")
-	for i, contexts := range []any{nil, ghTestObject{}, ghTestObject{"nodes": nil}, ghTestConnection(nil), ghTestObject{"nodes": []any{ghTestCheck()}},
-		ghTestObject{"nodes": []any{}, "pageInfo": ghTestObject{"hasNextPage": false}},
-		ghTestObject{"nodes": []any{}, "totalCount": nil, "pageInfo": ghTestObject{"hasNextPage": false}},
-		ghTestConnection(ghTestObject{}), ghTestConnection(missingConclusion), ghTestConnection(missingName),
-		ghTestConnection(ghTestObject{"__typename": "StatusContext", "context": "legacy", "state": nil}),
+	resolved["isResolved"] = true
+	const capped = "100-node cap"
+	for _, tc := range []struct {
+		field, warning string
+		completeNode   ghTestObject
+		malformed      map[string]any
+	}{
+		{"reviewThreads", "review feedback", resolved, map[string]any{
+			"nodes only":      ghTestObject{"nodes": []any{}},
+			"boolean count":   ghTestObject{"nodes": []any{}, "totalCount": false, "pageInfo": page},
+			"null resolved":   ghTestConnection(ghTestObject{"isResolved": nil}),
+			"string resolved": ghTestConnection(ghTestObject{"isResolved": "true"}),
+		}},
+		{"contexts", "checks incomplete", ghTestCheck(), map[string]any{
+			"nodes only": ghTestObject{"nodes": []any{ghTestCheck()}}, "empty check": ghTestConnection(ghTestObject{}),
+			"missing conclusion": ghTestConnection(missingConclusion), "missing name": ghTestConnection(missingName),
+			"null legacy state": ghTestConnection(ghTestObject{"__typename": "StatusContext", "context": "legacy", "state": nil}),
+		}},
 	} {
-		t.Run(fmt.Sprint(i), func(t *testing.T) {
-			node := ghTestNode(1)
-			ghTestContexts(node, contexts)
-			pr, client := ghTestPR(t, node)
-			if pr.ChecksComplete || pr.Status() == "ready" || !ghTestWarning(client.Warnings(), "checks incomplete") {
-				t.Fatal("incomplete check contexts accepted")
+		t.Run(tc.field, func(t *testing.T) {
+			for name, value := range common {
+				tc.malformed[name] = value
 			}
-		})
-	}
-}
-
-func TestGitHubNestedCapsPreventReady(t *testing.T) {
-	for _, field := range []string{"checks", "threads"} {
-		t.Run(field, func(t *testing.T) {
-			node := ghTestNode(1)
-			nodes := make([]any, 100)
-			for i := range nodes {
-				if field == "checks" {
-					nodes[i] = ghTestCheck()
+			capConnection := ghTestConnection(slices.Repeat([]any{tc.completeNode}, 100)...)
+			capConnection["totalCount"], capConnection["pageInfo"] = 101, ghTestObject{"hasNextPage": true}
+			tc.malformed[capped] = capConnection
+			var nodes []any
+			var names []string
+			for name, value := range tc.malformed {
+				node := ghTestNode(len(nodes) + 1)
+				if tc.field == "contexts" {
+					ghTestContexts(node, value)
 				} else {
-					thread := ghTestThread()
-					thread["isResolved"] = true
-					nodes[i] = thread
+					node[tc.field] = value
 				}
+				nodes, names = append(nodes, node), append(names, name)
 			}
-			connection := ghTestConnection(nodes...)
-			connection["totalCount"] = 101
-			connection["pageInfo"] = ghTestObject{"hasNextPage": true}
-			if field == "checks" {
-				ghTestContexts(node, connection)
-			} else {
-				node["reviewThreads"] = connection
+			prs, client := ghTestPRs(t, nodes...)
+			warnings := client.Warnings()
+			if len(warnings) != len(nodes) {
+				t.Errorf("want one warning per incomplete PR: %v", warnings)
 			}
-			pr, client := ghTestPR(t, node)
-			if pr.Status() != "unknown" || len(client.Warnings()) != 1 {
-				t.Fatal("nested cap produced false ready")
-			}
-			if field == "checks" && pr.ChecksComplete || field == "threads" && pr.FeedbackComplete {
-				t.Fatal("cap marked complete")
+			for i, pr := range prs {
+				t.Run(names[i], func(t *testing.T) {
+					complete := pr.FeedbackComplete
+					if tc.field == "contexts" {
+						complete = pr.ChecksComplete
+					}
+					if pr.Number != i+1 || complete || pr.Status() == "ready" || !ghTestWarning(warnings, pr.Key()+": "+tc.warning) {
+						t.Fatalf("incomplete %s accepted: %+v", tc.field, pr)
+					}
+					if names[i] == capped && pr.Status() != "unknown" {
+						t.Fatalf("expected unknown status at cap, got %s", pr.Status())
+					}
+				})
 			}
 		})
 	}
@@ -641,7 +647,7 @@ func TestGitHubUnavailableObjectsAndMismatchedIdentity(t *testing.T) {
 			t.Fatal("invalid viewer accepted")
 		}
 	}
-	client, _ := ghTestQueued(t, ghTestObject{"viewer": ghTestObject{"login": "me"}}, ghTestObject{"search": nil})
+	client, _ := ghTestQueuedMine(t, ghTestObject{"search": nil})
 	if _, err := client.Mine(context.Background()); err == nil || !strings.Contains(err.Error(), "no PR search results") {
 		t.Fatal("null search accepted")
 	}

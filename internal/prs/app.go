@@ -66,12 +66,6 @@ type branchResult struct {
 	observedAt time.Time
 }
 
-func branchLookups(ctx context.Context, github GitHub, queries []branchQuery) map[string]branchResult {
-	results := make(map[string]branchResult, len(queries))
-	visitBranches(ctx, github, queries, time.Now, func(q branchQuery, r branchResult) { results[q.key()] = r })
-	return results
-}
-
 // visit runs on the caller, never concurrently. Workers cannot emit late data.
 func visitBranches(ctx context.Context, github GitHub, queries []branchQuery, now func() time.Time, visit func(branchQuery, branchResult)) {
 	type response struct {
@@ -159,8 +153,8 @@ func assembleCatalog(mine []PullRequest, mineObservedAt time.Time, checkouts []C
 	authored := map[string]PullRequest{}
 	candidates := map[string]PullRequest{}
 	observations := map[string]time.Time{}
-	for _, p := range remotePRs(mine) {
-		p.Links = nil
+	mine = remotePRs(mine)
+	for _, p := range mine {
 		candidates[p.Key()] = p
 		observations[p.Key()] = mineObservedAt
 	}
@@ -175,46 +169,43 @@ func assembleCatalog(mine []PullRequest, mineObservedAt time.Time, checkouts []C
 			// CI can change without advancing updatedAt. For the same PR
 			// revision, prefer the most recently fetched source, not branch order.
 			if !exists || p.UpdatedAt > old.UpdatedAt || p.UpdatedAt == old.UpdatedAt && !result.observedAt.Before(observations[p.Key()]) {
-				p.Links = nil
 				candidates[p.Key()] = p
 				observations[p.Key()] = result.observedAt
 			}
 		}
 	}
-	for _, p := range remotePRs(mine) {
+	for _, p := range mine {
 		if current := candidates[p.Key()]; current.State != "MERGED" && current.State != "CLOSED" {
 			authored[p.Key()] = current
 		}
 	}
 	for _, checkout := range checkouts {
-		var opened, completed []PullRequest
-		for _, p := range candidates {
+		var open, completed bool
+		var latest PullRequest
+		var latestAt, latestKey string
+		for key, p := range candidates {
 			if !catalogMatches(p, checkout) {
 				continue
 			}
-			if p.State == "OPEN" {
-				opened = append(opened, p)
-			} else if p.State == "MERGED" || p.State == "CLOSED" {
-				completed = append(completed, p)
+			switch p.State {
+			case "OPEN":
+				authored[key], open = p, true
+			case "MERGED", "CLOSED":
+				at := p.CompletedAt
+				if at == "" {
+					at = p.UpdatedAt
+				}
+				if !completed || at > latestAt || at == latestAt && key < latestKey {
+					latest, latestAt, latestKey, completed = p, at, key, true
+				}
 			}
 		}
-		if len(opened) == 0 && len(completed) > 0 {
-			sort.Slice(completed, func(i, j int) bool {
-				timestamp := func(p PullRequest) string {
-					if p.CompletedAt != "" {
-						return p.CompletedAt
-					}
-					return p.UpdatedAt
-				}
-				x, y := timestamp(completed[i]), timestamp(completed[j])
-				if x != y {
-					return x > y
-				}
-				return completed[i].Key() < completed[j].Key()
-			})
-			opened = completed[:1]
+		if open {
+			continue
 		}
-		if len(opened) == 0 && checkout.inProgress() {
+		if completed {
+			authored[latestKey] = latest
+		} else if checkout.inProgress() {
 			p := localPullRequest(checkout)
 			if existing, ok := authored[p.Key()]; ok && existing.IsLocal() {
 				for _, link := range p.Links {
@@ -222,9 +213,6 @@ func assembleCatalog(mine []PullRequest, mineObservedAt time.Time, checkouts []C
 				}
 				p = existing
 			}
-			authored[p.Key()] = p
-		}
-		for _, p := range opened {
 			authored[p.Key()] = p
 		}
 	}
@@ -261,7 +249,8 @@ func (a *App) Load(ctx context.Context) (Catalog, error) {
 	}
 	github := a.GitHubFactory()
 	queries := checkoutQueries(checkouts)
-	results := branchLookups(ctx, github, queries)
+	results := make(map[string]branchResult, len(queries))
+	visitBranches(ctx, github, queries, time.Now, func(q branchQuery, r branchResult) { results[q.key()] = r })
 	if err := ctx.Err(); err != nil {
 		return Catalog{}, err
 	}

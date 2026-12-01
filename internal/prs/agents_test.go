@@ -255,10 +255,7 @@ func TestDiscoverInitialAgentStatesReuseSnapshotAndGitIdentity(t *testing.T) {
 
 func TestDiscoverAgentDirectoryAliasesAndPathlessFallback(t *testing.T) {
 	root := herdrGitRepo(t)
-	alias := t.TempDir() + "/alias"
-	if err := os.Symlink(root, alias); err != nil {
-		t.Fatal(err)
-	}
+	alias := testPathAlias(t, root)
 	for _, directory := range []string{alias, ""} {
 		s := Snapshot{Workspaces: []Workspace{herdrWorkspace("w", alias)}, Panes: []Pane{{ID: "p", WorkspaceID: "w", CWD: directory, Agent: "helper", AgentStatus: AgentIdle}}}
 		found, warnings, err := (Discoverer{}).Discover(context.Background(), s, "", "w", "")

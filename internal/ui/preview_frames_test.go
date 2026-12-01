@@ -8,7 +8,6 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/muesli/termenv"
 	"github.com/owenps/herdr-prs/internal/prs"
@@ -17,41 +16,28 @@ import (
 // Controlled provider stages; requests and rendering still use returned commands.
 func framePreview(t *testing.T) (*streamHarness, prs.Detail, chan prs.DetailUpdate, chan prs.CatalogUpdate) {
 	t.Helper()
-	old := lipgloss.ColorProfile()
-	lipgloss.SetColorProfile(termenv.TrueColor)
-	t.Cleanup(func() { lipgloss.SetColorProfile(old) })
-	p := fixture(1)
-	d := prs.Detail{PR: p, Body: "# Old styled heading\n\n" + strings.Repeat("paragraph\n\n", 25)}
+	useColorProfile(t, termenv.TrueColor)
+	d := styledDetail()
 	details, catalogs := make(chan prs.DetailUpdate, 1), make(chan prs.CatalogUpdate, 1)
 	details <- prs.DetailUpdate{Detail: d, Cached: true}
 	h := newStreamHarness(t, Actions{
 		LoadStream: func(ctx context.Context, force bool, emit func(prs.CatalogUpdate)) error {
 			if !force {
-				emit(prs.CatalogUpdate{Catalog: prs.Catalog{PRs: []prs.PullRequest{p, fixture(2)}}, Cached: true})
+				emit(prs.CatalogUpdate{Catalog: prs.Catalog{PRs: []prs.PullRequest{d.PR, fixture(2)}}, Cached: true})
 			}
-			for {
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				case update := <-catalogs:
-					emit(update)
-				}
-			}
+			return relayUpdates(ctx, catalogs, emit)
 		},
 		DetailStream: func(ctx context.Context, _ prs.PullRequest, _ bool, emit func(prs.DetailUpdate)) error {
-			for {
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				case update := <-details:
-					emit(update)
-				}
-			}
+			return relayUpdates(ctx, details, emit)
 		},
 	})
 	h.m.markdownProfile = termenv.TrueColor
 	h.start(h.m.Init())
-	h.until(t, func() bool { return h.m.detail != nil && len(h.m.renderPending) == 0 })
+	h.until(t, func() bool { return h.m.detail != nil })
+	if len(h.m.renderPending) != 1 || strings.Contains(plainDetail(h.m), "Old styled heading") {
+		t.Fatal("first body published before render delivery")
+	}
+	h.until(t, func() bool { return len(h.m.renderPending) == 0 })
 	assertMDColor(t, strings.Join(h.m.detailLines(), "\n"), "Old styled heading", mdGold)
 	return h, d, details, catalogs
 }
@@ -74,35 +60,20 @@ func nextRenderedFrame(t *testing.T, h *streamHarness) renderedDetailMsg {
 	}
 }
 
-func TestInitialPreviewPublishesStyledBodyOnce(t *testing.T) {
-	old := lipgloss.ColorProfile()
-	lipgloss.SetColorProfile(termenv.TrueColor)
-	t.Cleanup(func() { lipgloss.SetColorProfile(old) })
-	m := wideModel(t, Actions{Detail: func(_ context.Context, p prs.PullRequest) (prs.Detail, error) {
-		return prs.Detail{PR: p, Body: "# First styled heading"}, nil
-	}}, fixture(1))
-	m.markdownProfile = termenv.TrueColor
-	_, render := m.Update(previewRequest(t, m)())
-	if render == nil || strings.Contains(plain(m), "First styled heading") || !strings.Contains(m.notices(), "Loading") {
-		t.Fatal("first body flashed plaintext or hid rendering progress")
-	}
-	finishRender(t, m, render)
-	assertMDColor(t, strings.Join(m.detailLines(), "\n"), "First styled heading", mdGold)
-	if strings.Contains(m.notices(), "Loading") {
-		t.Fatal("rendering notice survived completed request")
-	}
-}
-
 func plainDetail(m *Model) string { return ansi.Strip(strings.Join(m.detailLines(), "\n")) }
+
+func scrolledPreviewFrame(m *Model, lines int) []string {
+	press(m, tea.KeyTab)
+	for range lines {
+		press(m, tea.KeyDown)
+	}
+	return slices.Clone(m.detailLines())
+}
 
 func TestIdenticalCachedLiveAndCatalogStagesReuseRenderedProse(t *testing.T) {
 	h, d, details, catalogs := framePreview(t)
 	m := h.m
-	h.deliver(tea.KeyMsg{Type: tea.KeyTab})
-	for range 5 {
-		h.deliver(tea.KeyMsg{Type: tea.KeyDown})
-	}
-	frame, epoch := slices.Clone(m.detailLines()), m.renderEpoch
+	frame, epoch := scrolledPreviewFrame(m, 5), m.renderEpoch
 	details <- prs.DetailUpdate{Detail: d}
 	h.until(t, func() bool { return !m.detailStale })
 	catalogs <- prs.CatalogUpdate{Catalog: cloneCatalog(m.catalog)}
@@ -133,11 +104,7 @@ func TestIdenticalCachedLiveAndCatalogStagesReuseRenderedProse(t *testing.T) {
 func TestSamePRProseSwapsAtomicallyWithoutScrollLoss(t *testing.T) {
 	h, d, details, _ := framePreview(t)
 	m := h.m
-	press(m, tea.KeyTab)
-	for range 7 {
-		press(m, tea.KeyDown)
-	}
-	frame := slices.Clone(m.detailLines())
+	frame := scrolledPreviewFrame(m, 7)
 	changed := d
 	changed.Body = "# New styled heading\n\n" + strings.Repeat("new paragraph\n\n", 25)
 	details <- prs.DetailUpdate{Detail: changed}
@@ -155,11 +122,7 @@ func TestSamePRProseSwapsAtomicallyWithoutScrollLoss(t *testing.T) {
 func TestExplicitRefreshRejectsCompletedOldRenderAndReusesIdenticalFrame(t *testing.T) {
 	h, d, details, _ := framePreview(t)
 	m := h.m
-	press(m, tea.KeyTab)
-	for range 7 {
-		press(m, tea.KeyDown)
-	}
-	frame := slices.Clone(m.detailLines())
+	frame := scrolledPreviewFrame(m, 7)
 	obsolete := d
 	obsolete.Body = "# Obsolete refresh body"
 	details <- prs.DetailUpdate{Detail: obsolete}

@@ -16,16 +16,11 @@ func TestCachedTimingLegacyEnrichedOnceAndUnknownFresh(t *testing.T) {
 			q := (branchQuery{"o/r", "topic"}).key()
 			g := &cacheGitHub{catalogGitHub: &catalogGitHub{}}
 			a, now := cacheFixture(t, g, Checkout{Branch: "topic", HeadRepository: "o/r", Repositories: []string{"o/r"}})
-			scope, _ := a.scope(context.Background(), g)
-			for _, key := range []string{"mine", "branch:" + q} {
-				if err := a.writeCache(context.Background(), scope, cacheRecord{Key: key, SavedAt: *now, PRs: []PullRequest{p}}); err != nil {
-					t.Fatal(err)
-				}
-			}
-			key := detailCacheKey(p)
-			if err := a.writeCache(context.Background(), scope, cacheRecord{Key: key, SavedAt: *now, Detail: &Detail{PR: p, Body: "cached prose"}}); err != nil {
-				t.Fatal(err)
-			}
+			seedCache(t, a, g,
+				cacheRecord{Key: "mine", SavedAt: *now, PRs: []PullRequest{p}},
+				cacheRecord{Key: "branch:" + q, SavedAt: *now, PRs: []PullRequest{p}},
+				cacheRecord{Key: detailCacheKey(p), SavedAt: *now, Detail: &Detail{PR: p, Body: "cached prose"}},
+			)
 			fresh := p
 			fresh.GroupTiming = &GroupTiming{Group: p.Group()} // Attempted but unknown is complete enrichment.
 			g.mine, g.branches = []PullRequest{fresh}, map[string][]PullRequest{q: {fresh}}
@@ -38,8 +33,7 @@ func TestCachedTimingLegacyEnrichedOnceAndUnknownFresh(t *testing.T) {
 			if len(details) != 2 || details[0].Detail.Body != "cached prose" || !details[0].FromCache || !details[0].Cached || details[1].FromCache {
 				t.Fatal(details)
 			}
-			b := NewCachedApp(a.App)
-			b.CacheDir, b.Now, b.ScopeProvider = a.CacheDir, a.Now, a.ScopeProvider
+			b := reopenCache(a)
 			cacheLoad(t, b, false)
 			details = cacheDetail(t, b, fresh, false)
 			if len(details) != 1 || details[0].Cached || !details[0].FromCache {

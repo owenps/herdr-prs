@@ -46,13 +46,17 @@ func (m *Model) renderKey(width int) detailRenderKey {
 	return detailRenderKey{m.detail.PR.Key(), m.renderContent, max(1, width), m.markdownProfile}
 }
 
-func (m *Model) clearRenderedDetails() {
+func (m *Model) cancelRenders() {
 	m.renderEpoch++
-	clear(m.renderedDetails)
 	for _, cancel := range m.renderPending {
 		cancel()
 	}
 	clear(m.renderPending)
+}
+
+func (m *Model) clearRenderedDetails() {
+	m.cancelRenders()
+	clear(m.renderedDetails)
 	m.fallbackLines = nil
 }
 
@@ -114,17 +118,22 @@ func (m *Model) renderDetail() tea.Cmd {
 	}
 }
 
+func clonePullRequest(p prs.PullRequest) prs.PullRequest {
+	if p.GroupTiming != nil {
+		timing := *p.GroupTiming
+		p.GroupTiming = &timing
+	}
+	if p.Local != nil {
+		local := *p.Local
+		p.Local = &local
+	}
+	p.Checks = slices.Clone(p.Checks)
+	p.Links = slices.Clone(p.Links)
+	return p
+}
+
 func cloneRenderDetail(d prs.Detail) prs.Detail {
-	if d.PR.GroupTiming != nil {
-		timing := *d.PR.GroupTiming
-		d.PR.GroupTiming = &timing
-	}
-	if d.PR.Local != nil {
-		local := *d.PR.Local
-		d.PR.Local = &local
-	}
-	d.PR.Checks = slices.Clone(d.PR.Checks)
-	d.PR.Links = slices.Clone(d.PR.Links)
+	d.PR = clonePullRequest(d.PR)
 	d.Reviews = slices.Clone(d.Reviews)
 	d.Comments = slices.Clone(d.Comments)
 	d.Threads = slices.Clone(d.Threads)

@@ -57,11 +57,39 @@ func cacheFixture(t *testing.T, g *cacheGitHub, checkouts ...Checkout) (*CachedA
 	cached.ScopeProvider = func(context.Context, GitHub) (string, error) { return "offline-account", nil }
 	return cached, &now
 }
+func reopenCache(a *CachedApp) *CachedApp {
+	b := NewCachedApp(a.App)
+	b.CacheDir, b.Now, b.ScopeProvider = a.CacheDir, a.Now, a.ScopeProvider
+	return b
+}
+
+func seedCache(t *testing.T, a *CachedApp, g GitHub, records ...cacheRecord) {
+	t.Helper()
+	ctx := context.Background()
+	scope, err := a.scope(ctx, g)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, record := range records {
+		if err := a.writeCache(ctx, scope, record); err != nil {
+			t.Fatalf("seed %s: %v", record.Key, err)
+		}
+		if _, ok := a.readCache(scope, record.Key); !ok {
+			t.Fatal("seeded record unreadable", record.Key)
+		}
+	}
+}
+
 func cacheLoad(t *testing.T, a *CachedApp, force bool) []CatalogUpdate {
 	t.Helper()
+	return cacheLoadResult(t, a, force, nil)
+}
+
+func cacheLoadResult(t *testing.T, a *CachedApp, force bool, wantErr error) []CatalogUpdate {
+	t.Helper()
 	var updates []CatalogUpdate
-	if err := a.Load(context.Background(), force, func(u CatalogUpdate) { updates = append(updates, u) }); err != nil {
-		t.Fatal(err)
+	if err := a.Load(context.Background(), force, func(u CatalogUpdate) { updates = append(updates, u) }); !errors.Is(err, wantErr) {
+		t.Fatalf("load error = %v, want %v", err, wantErr)
 	}
 	if len(updates) == 0 {
 		t.Fatal("no catalog emitted")
@@ -80,68 +108,83 @@ func cacheDetail(t *testing.T, a *CachedApp, p PullRequest, force bool) []Detail
 	return updates
 }
 
-func TestCachedLoadWorktreeFirstStagesBeforeMine(t *testing.T) {
+func TestCachedLoadPublishesLocalBeforeAuthAndBranchBeforeMine(t *testing.T) {
 	foreign := catalogPR("upstream/r", 1, "fork/r", "topic", "OPEN")
 	mine := catalogPR("mine/r", 2, "mine/r", "elsewhere", "OPEN")
-	q := (branchQuery{"upstream/r", "topic"}).key()
-	started, release := make(chan struct{}), make(chan struct{})
-	g := &cacheGitHub{catalogGitHub: &catalogGitHub{branches: map[string][]PullRequest{q: {foreign}}}}
-	g.mineHook = func(ctx context.Context) ([]PullRequest, error) {
-		close(started)
+	type checkpoint struct {
+		phase  string
+		resume chan struct{}
+	}
+	started := make(chan checkpoint, 3)
+	pause := func(ctx context.Context, phase string) error {
+		step := checkpoint{phase, make(chan struct{})}
 		select {
-		case <-release:
-			return []PullRequest{mine}, nil
+		case started <- step:
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return ctx.Err()
+		}
+		select {
+		case <-step.resume:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
 		}
 	}
-	a, _ := cacheFixture(t, g, Checkout{Branch: "topic", HeadRepository: "fork/r", Repositories: []string{"upstream/r"}, Links: []Link{{PaneID: "live"}}})
-	var discovered bool
-	discover := a.App.Discover
-	a.App.Discover = func(ctx context.Context, s Snapshot, p, w, popup string) ([]Checkout, []string, error) {
-		discovered = true
-		return discover(ctx, s, p, w, popup)
-	}
-	a.ScopeProvider = func(context.Context, GitHub) (string, error) {
-		if !discovered {
-			t.Error("auth before local discovery")
-		}
-		return "offline-account", nil
-	}
+	g := &cacheGitHub{catalogGitHub: &catalogGitHub{branch: func(ctx context.Context, _, _ string) ([]PullRequest, error) {
+		return []PullRequest{foreign}, pause(ctx, "branch")
+	}}}
+	g.mineHook = func(ctx context.Context) ([]PullRequest, error) { return []PullRequest{mine}, pause(ctx, "Mine") }
+	checkout := Checkout{Path: "/local", LocalID: "/local", Branch: "topic", LocalBranch: "topic", HeadRepository: "fork/r", Repositories: []string{"upstream/r"}, Links: []Link{{PaneID: "live"}}}
+	a, _ := cacheFixture(t, g, checkout)
+	a.ScopeProvider = func(ctx context.Context, _ GitHub) (string, error) { return "offline-account", pause(ctx, "auth") }
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	updates := make(chan CatalogUpdate, 8)
 	done := make(chan error, 1)
 	go func() { done <- a.Load(ctx, false, func(u CatalogUpdate) { updates <- u }) }()
-	select {
-	case <-started:
-	case <-ctx.Done():
-		t.Fatal("Mine never started")
-	}
-	select {
-	case u := <-updates:
-		if u.Cached || len(u.Catalog.PRs) != 1 || !u.Catalog.PRs[0].IsLocal() || len(u.Catalog.PRs[0].Links) != 1 {
-			t.Fatalf("local stage = %+v", u)
+	waitFor := func(phase string) chan struct{} {
+		t.Helper()
+		select {
+		case step := <-started:
+			if step.phase != phase {
+				t.Fatalf("%s started before %s", step.phase, phase)
+			}
+			return step.resume
+		case <-ctx.Done():
+			t.Fatalf("%s never started", phase)
+			return nil
 		}
-	default:
-		t.Fatal("missing immediate local stage")
 	}
-	select {
-	case u := <-updates:
-		if u.Cached || !reflect.DeepEqual(catalogKeys(u.Catalog), []string{"upstream/r#1"}) || len(u.Catalog.PRs[0].Links) != 1 {
-			t.Fatalf("branch stage = %+v", u)
+	published := func(stage string, keys ...string) CatalogUpdate {
+		t.Helper()
+		select {
+		case u := <-updates:
+			if u.Cached || !reflect.DeepEqual(catalogKeys(u.Catalog), keys) {
+				t.Fatalf("%s stage = %+v, want %v", stage, u, keys)
+			}
+			return u
+		default:
+			t.Fatalf("missing %s stage", stage)
+			return CatalogUpdate{}
 		}
-	default:
-		t.Fatal("Mine began without emitting linked rows")
 	}
-	close(release)
+	auth := waitFor("auth")
+	local := published("local before auth and network", "local:/local").Catalog.PRs[0]
+	if !local.IsLocal() || len(local.Links) != 1 {
+		t.Fatal("local discovery lost navigation", local)
+	}
+	close(auth)
+	close(waitFor("branch"))
+	mineRequest := waitFor("Mine")
+	linked := published("linked before Mine", "upstream/r#1").Catalog.PRs[0]
+	if len(linked.Links) != 1 {
+		t.Fatal("branch stage lost navigation", linked)
+	}
+	close(mineRequest)
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	last := <-updates
-	if !reflect.DeepEqual(catalogKeys(last.Catalog), []string{"mine/r#2", "upstream/r#1"}) {
-		t.Fatal(last)
-	}
+	published("final", "mine/r#2", "upstream/r#1")
 }
 
 func TestCachedLoadTTLRebindNewBranchesAndNoForeignLeak(t *testing.T) {
@@ -155,8 +198,7 @@ func TestCachedLoadTTLRebindNewBranchesAndNoForeignLeak(t *testing.T) {
 	a, now := cacheFixture(t, g, checkout)
 	cacheLoad(t, a, false)
 	// A new wrapper proves persistence, not merely popup memory.
-	b := NewCachedApp(a.App)
-	b.CacheDir, b.Now, b.ScopeProvider = a.CacheDir, a.Now, a.ScopeProvider
+	b := reopenCache(a)
 	discoveries := 0
 	checkout.Links = []Link{{PaneID: "new"}}
 	b.App.Discover = func(context.Context, Snapshot, string, string, string) ([]Checkout, []string, error) {
@@ -234,10 +276,9 @@ func TestCachedLoadForceFailureRetainsSourcesNotFreshAndClearsClosed(t *testing.
 	g.mineErr = failure
 	g.branchErrors = map[string]error{q: failure}
 	*now = now.Add(30 * time.Second)
-	var updates []CatalogUpdate
-	err := a.Load(context.Background(), true, func(u CatalogUpdate) { updates = append(updates, u) })
-	if !errors.Is(err, failure) || len(updates) < 3 {
-		t.Fatal(err, updates)
+	updates := cacheLoadResult(t, a, true, failure)
+	if len(updates) < 3 {
+		t.Fatal(updates)
 	}
 	// Forced refresh retains known PR rows instead of flashing provisional
 	// local-only rows; every publication here follows account verification.
@@ -252,10 +293,7 @@ func TestCachedLoadForceFailureRetainsSourcesNotFreshAndClearsClosed(t *testing.
 	// The failed branch remains stale while a successful Mine refresh removes closed authored rows.
 	*now = now.Add(31 * time.Second)
 	g.mine, g.mineErr = nil, nil
-	updates = nil
-	if err := a.Load(context.Background(), false, func(u CatalogUpdate) { updates = append(updates, u) }); !errors.Is(err, failure) {
-		t.Fatal(err)
-	}
+	updates = cacheLoadResult(t, a, false, failure)
 	if mineCalls, _ := g.counts(); mineCalls != 3 || g.calls[q] != 3 {
 		t.Fatal("failed refresh advanced source freshness", mineCalls, g.calls)
 	}
@@ -272,13 +310,20 @@ func TestCachedLoadForceFailureRetainsSourcesNotFreshAndClearsClosed(t *testing.
 	}
 }
 
-func TestCachedDetailTTLInvalidationLinksAndFailure(t *testing.T) {
+func TestCachedDetailSnapshotProvenanceAndInvalidation(t *testing.T) {
 	g := &cacheGitHub{catalogGitHub: &catalogGitHub{}}
 	a, now := cacheFixture(t, g)
 	p := catalogPR("up/r", 1, "fork/r", "topic", "OPEN")
 	p.HeadOID, p.UpdatedAt = "head1", "updated1"
 	p.CreatedAt, p.GroupTiming = "2025-12-01T00:00:00Z", &GroupTiming{Group: p.Group(), Since: "2025-12-02T00:00:00Z"}
 	p.Links = []Link{{PaneID: "old", Path: "/private-detail-path"}}
+	p.Checks = []Check{{Name: "CI", Conclusion: "FAILURE"}}
+	p.ReviewDecision, p.Unresolved = "CHANGES_REQUESTED", 2
+	stored := Detail{PR: p, Body: "cached prose", Reviews: []Review{{Body: "review"}}, Threads: []Thread{{Path: "file"}}}
+	body := stored.Body
+	g.detailHook = func(_ context.Context, pr PullRequest) (Detail, error) {
+		return Detail{PR: pr, Body: body, Reviews: stored.Reviews, Threads: stored.Threads}, nil
+	}
 	initial := cacheDetail(t, a, p, false)
 	if len(initial) != 1 || initial[0].Cached || initial[0].FromCache {
 		t.Fatal("live detail marked cached", initial)
@@ -292,15 +337,29 @@ func TestCachedDetailTTLInvalidationLinksAndFailure(t *testing.T) {
 		t.Fatal("detail persisted computed navigation", err)
 	}
 	p.Links = []Link{{PaneID: "live"}}
-	// Reopen to verify timing and raw detail persisted, not just popup memory.
-	b := NewCachedApp(a.App)
-	b.CacheDir, b.Now, b.ScopeProvider = a.CacheDir, a.Now, a.ScopeProvider
-	updates := cacheDetail(t, b, p, false)
-	if len(updates) != 1 || updates[0].Cached || !updates[0].FromCache || !reflect.DeepEqual(updates[0].Detail.PR, p) {
-		t.Fatal(updates)
+	stored.PR.Links = p.Links
+	p.Checks, p.ReviewDecision, p.Unresolved = nil, "APPROVED", 0
+	// Reopen to verify raw detail and timing persisted, while local links rebind.
+	updates := cacheDetail(t, reopenCache(a), p, false)
+	if len(updates) != 1 || updates[0].Cached || !updates[0].FromCache || !reflect.DeepEqual(updates[0].Detail, stored) {
+		t.Fatalf("cached snapshot or provenance changed: %+v", updates)
 	}
 	if _, calls := g.counts(); calls != 1 {
 		t.Fatal(calls)
+	}
+	checkRefresh := func(reason string, updates []DetailUpdate) {
+		t.Helper()
+		if len(updates) != 2 || !updates[0].Cached || !updates[0].FromCache || updates[1].Cached || updates[1].FromCache {
+			t.Fatalf("%s: expected stale cache then live detail, got %+v", reason, updates)
+		}
+	}
+	body = "live prose"
+	updates = cacheDetail(t, a, p, true)
+	checkRefresh("forced", updates)
+	want := stored
+	want.PR, want.Body = p, body
+	if !reflect.DeepEqual(updates[1].Detail, want) {
+		t.Fatalf("live snapshot changed: %+v", updates[1])
 	}
 	// Both metadata fields independently invalidate the otherwise fresh cache.
 	for _, field := range []string{"head", "updated"} {
@@ -309,10 +368,7 @@ func TestCachedDetailTTLInvalidationLinksAndFailure(t *testing.T) {
 		} else {
 			p.UpdatedAt = "updated2"
 		}
-		updates = cacheDetail(t, a, p, false)
-		if len(updates) != 2 || !updates[0].Cached || !updates[0].FromCache || updates[1].Cached || updates[1].FromCache {
-			t.Fatal(field, updates)
-		}
+		checkRefresh(field, cacheDetail(t, a, p, false))
 	}
 	failure := errors.New("offline detail")
 	g.detailHook = func(context.Context, PullRequest) (Detail, error) { return Detail{}, failure }
@@ -325,10 +381,7 @@ func TestCachedDetailTTLInvalidationLinksAndFailure(t *testing.T) {
 	}
 	*now = now.Add(time.Minute)
 	g.detailHook = nil
-	updates = cacheDetail(t, a, p, false)
-	if len(updates) != 2 || !updates[0].Cached || !updates[0].FromCache || updates[1].Cached || updates[1].FromCache {
-		t.Fatal(updates)
-	}
+	checkRefresh("TTL", cacheDetail(t, a, p, false))
 	other := p
 	other.Number++
 	updates = cacheDetail(t, a, other, false)
@@ -378,7 +431,7 @@ func TestCacheScopeIsolationAndAuthFailure(t *testing.T) {
 	}
 	// Production auth/cache seam: one token resolution scopes the same HTTP
 	// adapter, then a warm load verifies auth without fetching remote sources.
-	client, requests := ghTestQueued(t, ghTestObject{"viewer": ghTestObject{"login": "me"}}, ghTestSearch([]any{ghTestNode(1)}, false, nil, 1))
+	client, requests := ghTestQueuedMine(t, ghTestSearch([]any{ghTestNode(1)}, false, nil, 1))
 	resolutions := 0
 	client.tokenSource = func(context.Context) (string, error) { resolutions++; return "offline-secret", nil }
 	a.App.GitHubFactory = func() GitHub { return client }

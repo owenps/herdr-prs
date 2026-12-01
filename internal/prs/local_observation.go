@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"time"
@@ -65,21 +64,9 @@ func (a *CachedApp) observeCheckouts(ctx context.Context, checkouts []Checkout) 
 // are unknown, not a license to invent a newer start. Old observations survive
 // cacheMaxAge because their age is the information being tracked.
 func readObservation(path string, now time.Time) (time.Time, error) {
-	info, err := os.Lstat(path)
+	data, err := readCacheFile(path, 1024, true)
 	if err != nil {
 		return time.Time{}, err
-	}
-	if !info.Mode().IsRegular() || info.Size() > 1024 || info.Mode().Perm() != 0600 {
-		return time.Time{}, errors.New("invalid observation")
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		return time.Time{}, err
-	}
-	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, 1025))
-	if err != nil || len(data) > 1024 {
-		return time.Time{}, errors.New("invalid observation")
 	}
 	var record localObservation
 	if json.Unmarshal(data, &record) != nil || record.Version != 1 || record.Since.IsZero() || record.Since.After(now) {
@@ -167,35 +154,19 @@ func (a *CachedApp) firstSeen(ctx context.Context, key string) (time.Time, error
 	if err != nil {
 		return now, err
 	}
-	file, err := os.CreateTemp(dir, ".observation-*")
-	if err != nil {
-		return now, err
-	}
-	defer os.Remove(file.Name())
-	if _, err = file.Write(data); err == nil {
-		err = file.Close()
-	} else {
-		file.Close()
-	}
-	if err != nil {
-		return now, err
-	}
-	if err := ctx.Err(); err != nil {
+	// Another popup may have observed this branch first: never move it forward.
+	err = publishCacheFile(ctx, path, data, os.Link)
+	if err == context.Canceled || err == context.DeadlineExceeded {
 		return time.Time{}, err
 	}
-	// Publish a fully written 0600 record atomically, without replacement.
-	// Another popup may have observed this branch first: never move it forward.
-	if err := os.Link(file.Name(), path); err != nil {
-		if errors.Is(err, os.ErrExist) {
-			since, err := readObservation(path, now)
-			if err != nil {
-				delete(a.localSeen, key)
-				return time.Time{}, err
-			}
-			remember(since)
-			return since, nil
-		}
+	if !errors.Is(err, os.ErrExist) {
 		return now, err
 	}
-	return now, nil
+	since, err := readObservation(path, now)
+	if err != nil {
+		delete(a.localSeen, key)
+		return time.Time{}, err
+	}
+	remember(since)
+	return since, nil
 }

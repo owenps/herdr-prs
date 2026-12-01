@@ -124,130 +124,99 @@ func TestAppCatalogDeduplicatesIdentityAndRebuildsLinks(t *testing.T) {
 }
 
 func TestAppCatalogHeadIdentityAndAuthoredRetention(t *testing.T) {
+	checkout, _ := catalogDefaultAndFeature("main")
 	for _, state := range []string{"OPEN", "UNKNOWN", ""} {
-		for _, identity := range []struct {
-			name, head, branch string
-			matches            bool
-		}{
-			{"matching fork", "FORK/R", "main", true},
-			{"foreign fork", "other/r", "main", false},
-			{"branch case mismatch", "fork/r", "Main", false},
-			{"missing head", "", "main", false},
-		} {
-			for _, authored := range []bool{false, true} {
-				t.Run(fmt.Sprintf("%s/%s/authored=%v", state, identity.name, authored), func(t *testing.T) {
-					checkout := Checkout{Path: "/checkout", LocalBranch: "main", Branch: "main", DefaultBranch: "main", HeadRepository: "fork/r", Repositories: []string{"up/r"}, Links: []Link{{PaneID: "default"}}}
-					p := catalogPR("up/r", 1, identity.head, identity.branch, state)
-					p.Title, p.URL = "PR title", "https://github.com/up/r/pull/1"
+		for _, authored := range []bool{false, true} {
+			t.Run(fmt.Sprintf("state=%q/authored=%v", state, authored), func(t *testing.T) {
+				var source []PullRequest
+				want := map[string]PullRequest{}
+				for _, identity := range []struct {
+					head, branch string
+					matches      bool
+				}{
+					{"FORK/R", "main", true}, {"other/r", "main", false}, {"fork/r", "Main", false}, {"", "main", false},
+				} {
+					p := catalogPR("up/r", len(source)+1, identity.head, identity.branch, state)
+					p.Title = "PR title"
+					p.URL = fmt.Sprintf("https://github.com/up/r/pull/%d", p.Number)
 					p.Links = []Link{{PaneID: "stale"}}
-					g := &catalogGitHub{branches: map[string][]PullRequest{(branchQuery{"up/r", "main"}).key(): {p}}}
-					if authored {
-						g.mine = []PullRequest{p}
-					}
-					catalog, err := catalogApp(g, checkout).Load(context.Background())
-					if err != nil {
-						t.Fatal(err)
-					}
-					// Incomplete branch-only observations are not active PR evidence.
-					retained := authored || state == "OPEN" && identity.matches
-					if !retained {
-						if len(catalog.PRs) != 0 {
-							t.Fatal("unproven branch-only row retained", catalog)
+					source = append(source, p)
+					if authored || state == "OPEN" && identity.matches {
+						p.Links = nil
+						if identity.matches {
+							p.Links = checkout.Links
 						}
-						return
-					}
-					if len(catalog.PRs) != 1 {
-						t.Fatal("authored/eligible PR lost", catalog)
-					}
-					got := catalog.PRs[0]
-					if got.Key() != p.Key() || got.Title != p.Title || got.URL != p.URL || got.State != state || got.CompletedAt != "" || got.Group() != GroupInReview {
-						t.Fatal("PR identity/lifecycle changed", got)
-					}
-					var wantLinks []Link
-					if identity.matches {
-						wantLinks = checkout.Links
-					}
-					if !reflect.DeepEqual(got.Links, wantLinks) {
-						t.Fatal("head identity links", got.Links, wantLinks)
-					}
-					if p.Links[0].PaneID != "stale" {
-						t.Fatal("source mutated")
-					}
-				})
-			}
-		}
-	}
-}
-
-func TestAppCompletionSelectionGlobalAcrossQueriesAndCheckouts(t *testing.T) {
-	for _, separate := range []bool{false, true} {
-		for _, reverse := range []bool{false, true} {
-			t.Run(fmt.Sprintf("separate=%v/reverse=%v", separate, reverse), func(t *testing.T) {
-				old := catalogPR("a/repo", 1, "fork/repo", "topic", "MERGED")
-				old.CompletedAt = "2025-01-01T00:00:00Z"
-				old.UpdatedAt = "2026-01-01T00:00:00Z"
-				latest := catalogPR("b/repo", 2, "fork/repo", "topic", "CLOSED")
-				latest.CompletedAt = "2025-03-01T00:00:00Z"
-				fallback := catalogPR("b/repo", 3, "fork/repo", "topic", "MERGED")
-				fallback.UpdatedAt = "2025-02-01T00:00:00Z"
-				g := &catalogGitHub{branches: map[string][]PullRequest{(branchQuery{"a/repo", "topic"}).key(): {old}, (branchQuery{"b/repo", "topic"}).key(): {latest, fallback}}}
-				first := Checkout{Path: "/first", Branch: "topic", HeadRepository: "fork/repo", Repositories: []string{"a/repo", "b/repo"}, Links: []Link{{PaneID: "first"}}}
-				checkouts := []Checkout{first}
-				if separate {
-					checkouts[0].Repositories = []string{"a/repo"}
-					second := first
-					second.Path = "/second"
-					second.Repositories = []string{"b/repo"}
-					second.Links = []Link{{PaneID: "second"}}
-					checkouts = append(checkouts, second)
-				}
-				if reverse {
-					if separate {
-						checkouts[0], checkouts[1] = checkouts[1], checkouts[0]
-					} else {
-						checkouts[0].Repositories = []string{"b/repo", "a/repo"}
+						want[p.Key()] = p
 					}
 				}
-				c, err := catalogApp(g, checkouts...).Load(context.Background())
-				if err != nil {
-					t.Fatal(err)
+				// All four distinct PRs share a query but are retained and linked independently.
+				g := &catalogGitHub{branches: map[string][]PullRequest{(branchQuery{"up/r", "main"}).key(): source}}
+				if authored {
+					g.mine = source
 				}
-				if got := catalogKeys(c); !reflect.DeepEqual(got, []string{"b/repo#2"}) {
-					t.Fatalf("globally latest completed only: got %v", got)
+				got, err := catalogApp(g, checkout).Load(context.Background())
+				if err != nil || len(got.PRs) != len(want) {
+					t.Fatalf("PR retention: got %+v, %v; want %+v", got.PRs, err, want)
 				}
-				wantLinks := 1
-				if separate {
-					wantLinks = 2
+				for _, p := range got.PRs {
+					if expected := want[p.Key()]; !reflect.DeepEqual(p, expected) || p.Group() != GroupInReview {
+						t.Errorf("PR identity, lifecycle or links: got %+v; want %+v", p, expected)
+					}
+					delete(want, p.Key())
 				}
-				if len(c.PRs[0].Links) != wantLinks {
-					t.Fatalf("latest links = %+v", c.PRs[0].Links)
+				for _, p := range source {
+					if !reflect.DeepEqual(p.Links, []Link{{PaneID: "stale"}}) {
+						t.Errorf("source mutated: %+v", p)
+					}
 				}
 			})
 		}
 	}
 }
 
-func TestAppAllOpenPreferredToCompletedAndCompletionTie(t *testing.T) {
-	for _, open := range []bool{false, true} {
-		t.Run(fmt.Sprint(open), func(t *testing.T) {
-			first := catalogPR("a/repo", 1, "fork/repo", "topic", "MERGED")
-			first.CompletedAt = "2025-01-01T00:00:00Z"
-			second := catalogPR("b/repo", 2, "fork/repo", "topic", "CLOSED")
-			second.CompletedAt = first.CompletedAt
-			prs := []PullRequest{second, first}
-			want := []string{"a/repo#1"}
-			if open {
-				prs = append(prs, catalogPR("a/repo", 3, "fork/repo", "topic", "OPEN"), catalogPR("b/repo", 4, "fork/repo", "topic", "OPEN"))
-				want = []string{"a/repo#3", "b/repo#4"}
-			}
+func TestAppCompletionSelectionGlobalAcrossQueriesAndCheckouts(t *testing.T) {
+	old := catalogPR("a/repo", 1, "fork/repo", "topic", "MERGED")
+	old.CompletedAt, old.UpdatedAt = "2025-01-01T00:00:00Z", "2026-01-01T00:00:00Z"
+	latest := catalogPR("b/repo", 2, "fork/repo", "topic", "CLOSED")
+	latest.CompletedAt = "2025-03-01T00:00:00Z"
+	fallback := catalogPR("b/repo", 3, "fork/repo", "topic", "MERGED")
+	fallback.UpdatedAt = "2025-02-01T00:00:00Z"
+	completed := []PullRequest{old, latest, fallback}
+	tied := latest
+	tied.CompletedAt = old.CompletedAt
+	withOpen := []PullRequest{tied, old, catalogPR("a/repo", 3, "fork/repo", "topic", "OPEN"), catalogPR("b/repo", 4, "fork/repo", "topic", "OPEN")}
+
+	first := Checkout{Path: "/first", Branch: "topic", HeadRepository: "fork/repo", Repositories: []string{"a/repo"}, Links: []Link{{PaneID: "first"}}}
+	second, both, reversed := first, first, first
+	second.Path, second.Repositories, second.Links = "/second", []string{"b/repo"}, []Link{{PaneID: "second"}}
+	both.Repositories, reversed.Repositories = []string{"a/repo", "b/repo"}, []string{"b/repo", "a/repo"}
+	for _, tc := range []struct {
+		name      string
+		checkouts []Checkout
+		prs       []PullRequest
+		want      []string
+	}{
+		{"multiple queries", []Checkout{both}, completed, []string{"b/repo#2"}},
+		{"reversed queries", []Checkout{reversed}, completed, []string{"b/repo#2"}},
+		{"multiple checkouts", []Checkout{first, second}, completed, []string{"b/repo#2"}},
+		{"reversed checkouts", []Checkout{second, first}, completed, []string{"b/repo#2"}},
+		{"completion tie", []Checkout{reversed}, []PullRequest{tied, old}, []string{"a/repo#1"}},
+		{"all open beat completed", []Checkout{reversed}, withOpen, []string{"a/repo#3", "b/repo#4"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			g := &catalogGitHub{branches: map[string][]PullRequest{}}
-			for _, p := range prs {
-				key := (branchQuery{p.Repository, "topic"}).key()
+			for _, p := range tc.prs {
+				key := (branchQuery{p.Repository, p.Branch}).key()
 				g.branches[key] = append(g.branches[key], p)
 			}
-			c, err := catalogApp(g, Checkout{Branch: "topic", HeadRepository: "fork/repo", Repositories: []string{"b/repo", "a/repo"}, Links: []Link{{PaneID: "target"}}}).Load(context.Background())
-			if err != nil || !reflect.DeepEqual(catalogKeys(c), want) {
-				t.Fatalf("got %v, %v; want %v", catalogKeys(c), err, want)
+			c, err := catalogApp(g, tc.checkouts...).Load(context.Background())
+			if err != nil || !reflect.DeepEqual(catalogKeys(c), tc.want) {
+				t.Fatalf("got %v, %v; want %v", catalogKeys(c), err, tc.want)
+			}
+			for _, p := range c.PRs {
+				if len(p.Links) != len(tc.checkouts) {
+					t.Fatalf("%s links = %+v", p.Key(), p.Links)
+				}
 			}
 		})
 	}
@@ -434,8 +403,7 @@ func TestNewAppOriginAndPopupEnvironment(t *testing.T) {
 		}
 	})
 	t.Run("actual discovery excludes popup", func(t *testing.T) {
-		root := herdrGitRepo(t)
-		herdrGit(t, root, "remote", "add", "origin", "https://github.com/fork/repo.git")
+		root := herdrOriginRepo(t, "fork/repo")
 		t.Setenv("HERDR_PANE_ID", "popup")
 		t.Setenv("HERDR_PRS_ORIGIN_PANE", "origin")
 		t.Setenv("HERDR_PRS_ORIGIN_WORKSPACE", "ws")

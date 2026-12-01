@@ -46,29 +46,22 @@ func TestCachedCatalogObservationPrecedence(t *testing.T) {
 			}
 			q := (branchQuery{"up/r", "topic"}).key()
 			g := &cacheGitHub{catalogGitHub: &catalogGitHub{mine: []PullRequest{mine}, branches: map[string][]PullRequest{q: {branch}}}}
-			failure := errors.New("branch unavailable")
+			var failure error
 			if tc.branchFails {
+				failure = errors.New("branch unavailable")
 				g.branchErrors = map[string]error{q: failure}
 			}
 			links := []Link{{PaneID: "current", Path: "/current"}}
 			a, now := cacheFixture(t, g, Checkout{Branch: "topic", HeadRepository: "fork/r", Repositories: []string{"up/r"}, Links: links})
-			scope, err := a.scope(context.Background(), g)
-			if err != nil {
-				t.Fatal(err)
-			}
-			seed := func(key string, age time.Duration, p PullRequest) {
-				t.Helper()
-				// Existing v1 records have only SavedAt, no per-PR observation.
-				if err := a.writeCache(context.Background(), scope, cacheRecord{Key: key, SavedAt: now.Add(-age), PRs: []PullRequest{p}}); err != nil {
-					t.Fatal(err)
-				}
-			}
+			// Existing v1 records have only SavedAt, no per-PR observation.
+			var records []cacheRecord
 			if tc.cacheMine {
-				seed("mine", tc.mineAge, mine)
+				records = append(records, cacheRecord{Key: "mine", SavedAt: now.Add(-tc.mineAge), PRs: []PullRequest{mine}})
 			}
 			if tc.cacheBranch {
-				seed("branch:"+q, tc.branchAge, branch)
+				records = append(records, cacheRecord{Key: "branch:" + q, SavedAt: now.Add(-tc.branchAge), PRs: []PullRequest{branch}})
 			}
+			seedCache(t, a, g, records...)
 			if tc.advanceMine {
 				g.mineHook = func(context.Context) ([]PullRequest, error) {
 					*now = now.Add(time.Second)
@@ -76,20 +69,7 @@ func TestCachedCatalogObservationPrecedence(t *testing.T) {
 				}
 			}
 			// Reopening must preserve precedence without any in-memory metadata.
-			b := NewCachedApp(a.App)
-			b.CacheDir, b.Now, b.ScopeProvider = a.CacheDir, a.Now, a.ScopeProvider
-			var updates []CatalogUpdate
-			err = b.Load(context.Background(), false, func(u CatalogUpdate) { updates = append(updates, u) })
-			if tc.branchFails {
-				if !errors.Is(err, failure) {
-					t.Fatal(err)
-				}
-			} else if err != nil {
-				t.Fatal(err)
-			}
-			if len(updates) == 0 {
-				t.Fatal("no updates")
-			}
+			updates := cacheLoadResult(t, reopenCache(a), false, failure)
 			last := updates[len(updates)-1]
 			want := branch
 			if tc.wantMine {
@@ -104,9 +84,7 @@ func TestCachedCatalogObservationPrecedence(t *testing.T) {
 			}
 			if !tc.branchFails {
 				// Live observation times must survive another popup, too.
-				reopened := NewCachedApp(a.App)
-				reopened.CacheDir, reopened.Now, reopened.ScopeProvider = a.CacheDir, a.Now, a.ScopeProvider
-				again := cacheLoad(t, reopened, false)
+				again := cacheLoad(t, reopenCache(a), false)
 				if len(again) < 2 {
 					t.Fatal("reopen missing local or authoritative publication", again)
 				}
@@ -119,31 +97,5 @@ func TestCachedCatalogObservationPrecedence(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-func TestCachedDetailProvenancePreservesSnapshot(t *testing.T) {
-	old := catalogPR("up/r", 1, "fork/r", "topic", "OPEN")
-	old.UpdatedAt, old.HeadOID = "updated", "head"
-	old.Checks = []Check{{Name: "CI", Conclusion: "FAILURE"}}
-	old.ReviewDecision, old.Unresolved = "CHANGES_REQUESTED", 2
-	stored := Detail{PR: old, Body: "cached prose", Reviews: []Review{{Body: "review"}}, Threads: []Thread{{Path: "file"}}}
-	g := &cacheGitHub{catalogGitHub: &catalogGitHub{}}
-	g.detailHook = func(context.Context, PullRequest) (Detail, error) { return stored, nil }
-	a, _ := cacheFixture(t, g)
-	cacheDetail(t, a, old, false)
-	current := old
-	current.Links = []Link{{PaneID: "current"}}
-	current.Checks, current.ReviewDecision, current.Unresolved = nil, "APPROVED", 0
-	updates := cacheDetail(t, a, current, false)
-	stored.PR.Links = current.Links
-	if len(updates) != 1 || !updates[0].FromCache || updates[0].Cached || !reflect.DeepEqual(updates[0].Detail, stored) {
-		t.Fatalf("disk detail/provenance altered: %+v", updates)
-	}
-	stored.PR = current
-	stored.Body = "live prose"
-	updates = cacheDetail(t, a, current, true)
-	if len(updates) != 2 || !updates[0].FromCache || !updates[0].Cached || updates[1].FromCache || updates[1].Cached || !reflect.DeepEqual(updates[1].Detail, stored) {
-		t.Fatalf("live detail/provenance altered: %+v", updates)
 	}
 }

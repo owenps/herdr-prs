@@ -30,21 +30,19 @@ func streamCommand(ctx context.Context, cancel context.CancelFunc, run func(func
 			err := run(emit)
 			emit(done(err))
 		}()
-		return receiveStream(ctx, cancel, messages)()
-	}
-}
-
-func receiveStream(ctx context.Context, cancel context.CancelFunc, messages <-chan tea.Msg) tea.Cmd {
-	return func() tea.Msg {
-		select {
-		case <-ctx.Done():
-			return nil
-		case msg, ok := <-messages:
-			if !ok {
-				cancel()
+		var next tea.Cmd
+		next = func() tea.Msg {
+			select {
+			case <-ctx.Done():
 				return nil
+			case msg, ok := <-messages:
+				if !ok {
+					cancel()
+					return nil
+				}
+				return streamMsg{message: msg, next: next}
 			}
-			return streamMsg{message: msg, next: receiveStream(ctx, cancel, messages)}
 		}
+		return next()
 	}
 }

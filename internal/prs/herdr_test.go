@@ -308,6 +308,26 @@ func herdrGitRepo(t *testing.T) string {
 	herdrGit(t, root, "-c", "user.name=Offline", "-c", "user.email=offline@example.invalid", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "offline fixture")
 	return root
 }
+func herdrOriginRepo(t *testing.T, repo string) string {
+	t.Helper()
+	root := herdrGitRepo(t)
+	herdrGit(t, root, "remote", "add", "origin", "https://github.com/"+repo+".git")
+	return root
+}
+
+func testPathAlias(t *testing.T, target string) string {
+	t.Helper()
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(target, alias); err != nil {
+		t.Fatal(err)
+	}
+	return alias
+}
+
+func discoverTestPane(ctx context.Context, d Discoverer, root string) ([]Checkout, []string, error) {
+	return d.Discover(ctx, Snapshot{Panes: []Pane{{ID: "p", CWD: root}}}, "p", "", "")
+}
+
 func herdrWorkspace(id, root string) Workspace {
 	w := Workspace{ID: id, Label: id}
 	w.Worktree = &struct {
@@ -424,7 +444,7 @@ func TestDiscoverDefaultBranchFromLocalRemoteHEAD(t *testing.T) {
 			if tt.tracking != "" {
 				herdrGit(t, root, "config", "--local", "branch."+local+".remote", tt.tracking)
 			}
-			found, warnings, err := (Discoverer{}).Discover(context.Background(), Snapshot{Panes: []Pane{{ID: "p", CWD: root}}}, "p", "", "")
+			found, warnings, err := discoverTestPane(context.Background(), Discoverer{}, root)
 			if err != nil || len(found) != 1 || found[0].DefaultBranch != tt.want || found[0].LocalBranch != local {
 				t.Fatalf("default discovery = %+v, %v, %v; want %q", found, warnings, err, tt.want)
 			}
@@ -438,8 +458,7 @@ func TestDiscoverDefaultBranchFromLocalRemoteHEAD(t *testing.T) {
 func TestDiscoverDefaultBranchRejectsNonHEADAndCrossRemoteRefs(t *testing.T) {
 	for _, kind := range []string{"ordinary HEAD ref", "cross-remote symref", "non-HEAD symref", "unconfigured remote"} {
 		t.Run(kind, func(t *testing.T) {
-			root := herdrGitRepo(t)
-			herdrGit(t, root, "remote", "add", "origin", "https://github.com/o/r.git")
+			root := herdrOriginRepo(t, "o/r")
 			switch kind {
 			case "ordinary HEAD ref":
 				herdrGit(t, root, "update-ref", "refs/remotes/origin/HEAD", "HEAD")
@@ -452,7 +471,7 @@ func TestDiscoverDefaultBranchRejectsNonHEADAndCrossRemoteRefs(t *testing.T) {
 			case "unconfigured remote":
 				herdrRemoteDefault(t, root, "old-remote", "main")
 			}
-			found, warnings, err := (Discoverer{}).Discover(context.Background(), Snapshot{Panes: []Pane{{ID: "p", CWD: root}}}, "p", "", "")
+			found, warnings, err := discoverTestPane(context.Background(), Discoverer{}, root)
 			if err != nil || len(warnings) != 0 || len(found) != 1 || found[0].DefaultBranch != "" || found[0].HeadRepository != "o/r" {
 				t.Fatalf("untrusted default = %+v, %v, %v", found, warnings, err)
 			}
@@ -461,16 +480,12 @@ func TestDiscoverDefaultBranchRejectsNonHEADAndCrossRemoteRefs(t *testing.T) {
 }
 
 func TestDiscoverDefaultBranchLinkedWorktreeAndCanonicalDedup(t *testing.T) {
-	root := herdrGitRepo(t)
-	herdrGit(t, root, "remote", "add", "origin", "https://github.com/o/r.git")
+	root := herdrOriginRepo(t, "o/r")
 	herdrRemoteDefault(t, root, "origin", "release/stable")
 	worktree := filepath.Join(t.TempDir(), "linked")
 	herdrGit(t, root, "worktree", "add", "-b", "feature", worktree)
 	worktree = canonicalPath(worktree)
-	alias := filepath.Join(t.TempDir(), "alias")
-	if err := os.Symlink(worktree, alias); err != nil {
-		t.Fatal(err)
-	}
+	alias := testPathAlias(t, worktree)
 	found, warnings, err := (Discoverer{}).Discover(context.Background(), Snapshot{Panes: []Pane{{ID: "p", CWD: worktree}, {ID: "alias", CWD: alias}}}, "p", "", "")
 	if err != nil || len(warnings) != 0 || len(found) != 1 || found[0].Path != worktree || found[0].DefaultBranch != "release/stable" || found[0].LocalBranch != "feature" || len(found[0].Links) != 2 {
 		t.Fatalf("linked worktree = %+v, %v, %v", found, warnings, err)
@@ -485,8 +500,7 @@ func TestDiscoverDefaultBranchLinkedWorktreeAndCanonicalDedup(t *testing.T) {
 func TestDiscoverUnknownDefaultPreservesMappedPRIdentityOffline(t *testing.T) {
 	for _, failDefault := range []bool{false, true} {
 		t.Run(fmt.Sprint(failDefault), func(t *testing.T) {
-			root := herdrGitRepo(t)
-			herdrGit(t, root, "remote", "add", "origin", "https://github.com/o/r.git")
+			root := herdrOriginRepo(t, "o/r")
 			herdrGit(t, root, "config", "--local", "init.defaultBranch", "local")
 			herdrGit(t, root, "config", "--local", "branch.local.remote", "origin")
 			herdrGit(t, root, "config", "--local", "branch.local.merge", "refs/heads/remote/topic")
@@ -508,7 +522,7 @@ func TestDiscoverUnknownDefaultPreservesMappedPRIdentityOffline(t *testing.T) {
 				}
 				return RunCommand(ctx, args...)
 			}}
-			found, warnings, err := d.Discover(context.Background(), Snapshot{Panes: []Pane{{ID: "p", CWD: root}}}, "p", "", "")
+			found, warnings, err := discoverTestPane(context.Background(), d, root)
 			if err != nil || len(found) != 1 || found[0].DefaultBranch != "" || found[0].LocalBranch != "local" || found[0].Branch != "remote/topic" || found[0].HeadRepository != "o/r" || !reflect.DeepEqual(found[0].Repositories, []string{"o/r"}) {
 				t.Fatalf("PR identity = %+v, %v, %v", found, warnings, err)
 			}
@@ -522,8 +536,7 @@ func TestDiscoverUnknownDefaultPreservesMappedPRIdentityOffline(t *testing.T) {
 func TestDiscoverDefaultBranchCancellation(t *testing.T) {
 	for _, kind := range []string{"caller cancellation", "runner cancellation", "runner deadline"} {
 		t.Run(kind, func(t *testing.T) {
-			root := herdrGitRepo(t)
-			herdrGit(t, root, "remote", "add", "origin", "https://github.com/o/r.git")
+			root := herdrOriginRepo(t, "o/r")
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			want := error(context.Canceled)
@@ -539,23 +552,36 @@ func TestDiscoverDefaultBranchCancellation(t *testing.T) {
 				}
 				return RunCommand(ctx, args...)
 			}}
-			if _, _, err := d.Discover(ctx, Snapshot{Panes: []Pane{{ID: "p", CWD: root}}}, "p", "", ""); !errors.Is(err, want) {
+			if _, _, err := discoverTestPane(ctx, d, root); !errors.Is(err, want) {
 				t.Fatalf("default resolution cancellation = %v; want %v", err, want)
 			}
 		})
 	}
 }
 
-func TestDiscoverExcludesNonGitAndMissingCWDSpaces(t *testing.T) {
+func TestDiscoverExcludesNonGitSpacesWithoutHidingAuthoredPRs(t *testing.T) {
 	notGit := t.TempDir()
-	s := Snapshot{Workspaces: []Workspace{herdrWorkspace("nongit", notGit), {ID: "empty"}, {ID: "panes"}}, Panes: []Pane{{ID: "p", WorkspaceID: "panes", CWD: notGit}, {ID: "missing", WorkspaceID: "panes"}}}
+	s := Snapshot{Workspaces: []Workspace{herdrWorkspace("nongit", notGit), {ID: "empty"}, {ID: "panes"}}, Panes: []Pane{
+		{ID: "p", WorkspaceID: "panes", CWD: notGit},
+		{ID: "second", WorkspaceID: "panes", CWD: notGit},
+		{ID: "missing", WorkspaceID: "panes"},
+		{ID: "independent", CWD: notGit},
+	}}
 	found, warnings, err := (Discoverer{}).Discover(context.Background(), s, "p", "panes", "")
 	if err != nil || len(found) != 0 || len(warnings) != 0 {
 		t.Fatalf("excluded spaces = %+v, %v, %v", found, warnings, err)
 	}
+	p := catalogPR("o/r", 1, "o/r", "main", "OPEN")
+	catalog := assembleCatalog([]PullRequest{p}, time.Time{}, found, nil, nil, nil)
+	if len(catalog.PRs) != 1 || catalog.PRs[0].Key() != p.Key() || len(catalog.PRs[0].Links) != 0 {
+		t.Fatal("non-Git exclusion affected authored PR visibility", catalog)
+	}
+}
+
+func TestDiscoverGitWorkspaceMetadataFallback(t *testing.T) {
 	root := herdrGitRepo(t)
-	s = Snapshot{Workspaces: []Workspace{herdrWorkspace("git", root)}, Panes: []Pane{{ID: "missing", WorkspaceID: "git"}}}
-	found, warnings, err = (Discoverer{}).Discover(context.Background(), s, "", "git", "")
+	s := Snapshot{Workspaces: []Workspace{herdrWorkspace("git", root)}, Panes: []Pane{{ID: "missing", WorkspaceID: "git"}}}
+	found, warnings, err := (Discoverer{}).Discover(context.Background(), s, "", "git", "")
 	if err != nil || len(found) != 1 || len(warnings) != 0 || len(found[0].Links) != 2 {
 		t.Fatalf("Git metadata fallback = %+v, %v, %v", found, warnings, err)
 	}
@@ -585,43 +611,8 @@ func TestDiscoverSkipsDeletedWorktreeInSnapshot(t *testing.T) {
 	}
 }
 
-func TestDiscoverNestedCheckoutPopupAndCurrentOrigin(t *testing.T) {
-	root := herdrGitRepo(t)
-	herdrGit(t, root, "remote", "add", "origin", "https://github.com/o/r.git")
-	nested := filepath.Join(root, "src", "nested")
-	if err := os.MkdirAll(nested, 0700); err != nil {
-		t.Fatal(err)
-	}
-	s := Snapshot{FocusedPaneID: "popup", FocusedWorkspaceID: "ws", Workspaces: []Workspace{herdrWorkspace("ws", root)}, Tabs: []Tab{{ID: "tab", WorkspaceID: "ws", Label: "topic tab"}}, Panes: []Pane{
-		{ID: "popup", WorkspaceID: "ws", TabID: "tab", CWD: root, Agent: "popup-agent"},
-		{ID: "origin", WorkspaceID: "ws", TabID: "tab", CWD: "/not/a/repo", ForegroundCWD: nested},
-		{ID: "agent", WorkspaceID: "ws", TabID: "tab", CWD: root, Agent: "agent"},
-	}}
-	found, warnings, err := (Discoverer{}).Discover(context.Background(), s, "origin", "ws", "popup")
-	if err != nil || len(warnings) != 0 || len(found) != 1 {
-		t.Fatalf("nested discovery = %+v, %v, %v", found, warnings, err)
-	}
-	c := found[0]
-	if c.Path != root || len(c.Links) != 3 {
-		t.Fatalf("checkout = %+v", c)
-	}
-	for _, l := range c.Links {
-		if l.PaneID == "popup" || l.Current != (l.PaneID == "origin") || l.Path != root || l.LocalBranch != "local" {
-			t.Errorf("incorrect link: %+v", l)
-		}
-		if l.PaneID != "" && l.Label != "topic tab" {
-			t.Errorf("missing tab label: %+v", l)
-		}
-	}
-	preferred, ok := (PullRequest{Links: c.Links}).PreferredLink()
-	if !ok || preferred.PaneID != "origin" {
-		t.Fatalf("current origin not preferred: %+v", preferred)
-	}
-}
-
 func TestDiscoverWorkspaceFallbackDetachedAndUnusableCheckouts(t *testing.T) {
-	root := herdrGitRepo(t)
-	herdrGit(t, root, "remote", "add", "origin", "https://github.com/o/r.git")
+	root := herdrOriginRepo(t, "o/r")
 	for _, origin := range []string{"", "closed-origin"} {
 		s := Snapshot{Workspaces: []Workspace{herdrWorkspace("ws", root)}, Panes: []Pane{{ID: "popup", WorkspaceID: "ws", CWD: root}}}
 		found, warnings, err := (Discoverer{}).Discover(context.Background(), s, origin, "ws", "popup")
@@ -630,13 +621,13 @@ func TestDiscoverWorkspaceFallbackDetachedAndUnusableCheckouts(t *testing.T) {
 		}
 	}
 	herdrGit(t, root, "checkout", "--detach", "HEAD")
-	found, warnings, err := (Discoverer{}).Discover(context.Background(), Snapshot{Panes: []Pane{{ID: "p", CWD: root}}}, "p", "", "")
+	found, warnings, err := discoverTestPane(context.Background(), Discoverer{}, root)
 	if err != nil || len(found) != 1 || found[0].HeadRepository != "" || len(found[0].Repositories) != 0 || found[0].Links[0].Path != root || found[0].Links[0].LocalBranch != "" || !catalogWarning(warnings, "detached HEAD") {
 		t.Fatalf("detached = %+v, %v, %v", found, warnings, err)
 	}
 	other := herdrGitRepo(t)
 	herdrGit(t, other, "remote", "add", "origin", "https://gitlab.com/o/r.git")
-	found, warnings, err = (Discoverer{}).Discover(context.Background(), Snapshot{Panes: []Pane{{ID: "p", CWD: other}}}, "p", "", "")
+	found, warnings, err = discoverTestPane(context.Background(), Discoverer{}, other)
 	if err != nil || len(found) != 1 || len(warnings) != 0 || found[0].Path != other || found[0].HeadRepository != "" || len(found[0].Repositories) != 0 || found[0].Links[0].LocalBranch != "local" {
 		t.Fatalf("non-GitHub = %+v, %v, %v", found, warnings, err)
 	}

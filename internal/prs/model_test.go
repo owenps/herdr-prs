@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-func TestPullRequestConservativeStatus(t *testing.T) {
+func TestPullRequestWorkflowStatusAndGroup(t *testing.T) {
 	ready := PullRequest{State: "OPEN", FeedbackComplete: true, ChecksComplete: true, MergeState: "CLEAN", Mergeable: "MERGEABLE", ReviewDecision: "APPROVED"}
 	type statusCase struct {
 		name   string
@@ -15,6 +15,8 @@ func TestPullRequestConservativeStatus(t *testing.T) {
 	}
 	tests := []statusCase{
 		{"ready", func(*PullRequest) {}, "ready"},
+		{"local", func(p *PullRequest) { *p = PullRequest{Local: &LocalWork{ID: "work"}} }, ""},
+		{"missing lifecycle and metadata", func(p *PullRequest) { *p = PullRequest{} }, "unknown"},
 		{"missing feedback", func(p *PullRequest) { p.FeedbackComplete = false }, "unknown"},
 		{"missing checks", func(p *PullRequest) { p.ChecksComplete = false }, "unknown"},
 		{"missing state", func(p *PullRequest) { p.State = "" }, "unknown"},
@@ -71,7 +73,15 @@ func TestPullRequestConservativeStatus(t *testing.T) {
 		conclusion := conclusion
 		tests = append(tests, statusCase{conclusion, func(p *PullRequest) { p.Checks = []Check{{Status: "COMPLETED", Conclusion: conclusion}} }, "ready"})
 	}
-	priorities := map[string]int{"draft": 0, "feedback": 1, "checks failing": 2, "conflicts": 3, "ready": 4, "checks running": 5, "in review": 6, "unknown": 7, "merged": 8, "closed": 9}
+	workflow := map[string]struct {
+		priority int
+		group    Group
+	}{
+		"": {5, GroupInProgress}, "draft": {0, GroupInProgress}, "feedback": {1, GroupInReview},
+		"checks failing": {2, GroupInReview}, "conflicts": {3, GroupInReview}, "ready": {4, GroupInReview},
+		"checks running": {5, GroupInReview}, "in review": {6, GroupInReview}, "unknown": {7, GroupInReview},
+		"merged": {8, GroupDone}, "closed": {9, GroupCancelled},
+	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			p := ready
@@ -79,8 +89,12 @@ func TestPullRequestConservativeStatus(t *testing.T) {
 			if got := p.Status(); got != tt.want {
 				t.Fatalf("status = %q, want %q", got, tt.want)
 			}
-			if got := p.Priority(); got != priorities[tt.want] {
-				t.Fatalf("priority = %d, want %d", got, priorities[tt.want])
+			want := workflow[tt.want]
+			if got := p.Priority(); got != want.priority {
+				t.Fatalf("priority = %d, want %d", got, want.priority)
+			}
+			if got := p.Group(); got != want.group || !strings.Contains(p.SearchText(), string(want.group)) {
+				t.Fatalf("group = %q, want %q in group and search text %q", got, want.group, p.SearchText())
 			}
 		})
 	}

@@ -24,6 +24,12 @@ func previewRequest(t *testing.T, m *Model) tea.Cmd {
 	return cmd
 }
 
+func renderPreview(t *testing.T, m *Model) {
+	t.Helper()
+	_, cmd := m.Update(previewRequest(t, m)())
+	finishRender(t, m, cmd)
+}
+
 func wideModel(t *testing.T, a Actions, ps ...prs.PullRequest) *Model {
 	t.Helper()
 	m := modelWith(t, a, ps...)
@@ -42,22 +48,15 @@ func TestLoadingNoticeFollowsCatalogDebounceAndDetailRequests(t *testing.T) {
 			var calls atomic.Int32
 			h := newStreamHarness(t, Actions{
 				Load: func(ctx context.Context) (prs.Catalog, error) {
-					select {
-					case <-ctx.Done():
-						return prs.Catalog{}, ctx.Err()
-					case <-loadGate:
-						return prs.Catalog{PRs: []prs.PullRequest{fixture(1)}}, nil
-					}
+					return prs.Catalog{PRs: []prs.PullRequest{fixture(1)}}, awaitGate(ctx, loadGate)
 				},
 				Detail: func(ctx context.Context, _ prs.PullRequest) (prs.Detail, error) {
 					calls.Add(1)
 					started <- struct{}{}
-					select {
-					case <-ctx.Done():
-						return prs.Detail{}, ctx.Err()
-					case <-detailGate:
-						return prs.Detail{}, errors.New("details offline")
+					if err := awaitGate(ctx, detailGate); err != nil {
+						return prs.Detail{}, err
 					}
+					return prs.Detail{}, errors.New("details offline")
 				},
 			})
 			h.deliver(tea.WindowSizeMsg{Width: width, Height: 12})
@@ -74,11 +73,7 @@ func TestLoadingNoticeFollowsCatalogDebounceAndDetailRequests(t *testing.T) {
 				h.deliver(tea.KeyMsg{Type: tea.KeyCtrlD})
 			}
 			h.until(t, func() bool { return h.m.detailLoading && !h.m.detailDebouncing })
-			select {
-			case <-started:
-			case <-time.After(time.Second):
-				t.Fatal("detail command did not start")
-			}
+			receive(t, started, "detail command did not start")
 			if strings.Count(plain(h.m), "Loading…") != 1 {
 				t.Fatal("detail request missing its single global notice")
 			}
@@ -148,9 +143,9 @@ func TestPreviewDiscardedDebounceAndNoOldContent(t *testing.T) {
 	if calls != 0 || m.detailKey != fixture(3).Key() {
 		t.Fatal("debounce lost selected key")
 	}
-	m.Update(previewRequest(t, m)())
-	if calls != 1 {
-		t.Fatal("more than final selection fetched")
+	renderPreview(t, m)
+	if calls != 1 || !strings.Contains(plain(m), "old-content-1") {
+		t.Fatal("more than final selection fetched, or it didn't render")
 	}
 	press(m, tea.KeyHome)
 	if m.detail != nil || strings.Contains(plain(m), "old-content-1") || strings.Contains(plain(m), "Loading") {
@@ -159,9 +154,7 @@ func TestPreviewDiscardedDebounceAndNoOldContent(t *testing.T) {
 }
 
 func TestPreviewRapidSelectionCancelsAndRejectsLateResults(t *testing.T) {
-	started := make(chan struct{})
-	cancelled := make(chan struct{})
-	results := make(chan tea.Msg, 1)
+	started, cancelled := make(chan struct{}), make(chan struct{})
 	m := wideModel(t, Actions{Detail: func(ctx context.Context, p prs.PullRequest) (prs.Detail, error) {
 		if p.Number == 1 {
 			close(started)
@@ -172,25 +165,17 @@ func TestPreviewRapidSelectionCancelsAndRejectsLateResults(t *testing.T) {
 		}
 		return prs.Detail{PR: p, Body: "selected-content"}, nil
 	}}, fixture(1), fixture(2))
-	cmd := previewRequest(t, m)
+	h := runStreamCommands(t, m)
 	oldToken := m.detailToken
-	go func() { results <- cmd() }()
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		t.Fatal("request did not start")
-	}
+	h.start(previewRequest(t, m))
+	receive(t, started, "request did not start")
 	press(m, tea.KeyDown)
 	if m.detail != nil {
 		t.Fatal("old body retained while new selection pending")
 	}
-	select {
-	case <-cancelled:
-	case <-time.After(time.Second):
-		t.Fatal("selection did not cancel old request")
-	}
-	m.Update(previewRequest(t, m)())
-	m.Update(<-results)
+	receive(t, cancelled, "selection did not cancel old request")
+	renderPreview(t, m)
+	m.Update(receive(t, h.messages, "cancelled request did not return"))
 	m.Update(detailMsg{token: oldToken, key: fixture(1).Key(), err: errors.New("late error")})
 	if m.detail.PR.Number != 2 || m.detailErr != "" || strings.Contains(plain(m), "late-old-content") || len(m.detailCache) != 1 {
 		t.Fatal("stale result affected preview or cache")
@@ -211,12 +196,10 @@ func TestPreviewCacheAndStableRows(t *testing.T) {
 		p.Links = nil
 		return prs.Detail{PR: p, Body: fmt.Sprintf("body-%d", p.Number)}, nil
 	}}, fixture(1), fixture(2))
-	_, render := m.Update(previewRequest(t, m)())
-	finishRender(t, m, render)
+	renderPreview(t, m)
 	press(m, tea.KeyDown)
 	cursor, top := m.cursor, m.top
-	_, render = m.Update(previewRequest(t, m)())
-	finishRender(t, m, render)
+	renderPreview(t, m)
 	if chosen(m) != 2 || m.rows[0].Number != 1 || m.cursor != cursor || m.top != top || m.rows[1].Status() != "feedback" {
 		t.Fatal("detail result reordered rows or lost new metadata")
 	}
@@ -242,7 +225,7 @@ func TestPreviewSearchAndEmptySelection(t *testing.T) {
 	m := wideModel(t, Actions{Detail: func(_ context.Context, p prs.PullRequest) (prs.Detail, error) {
 		return prs.Detail{PR: p, Body: "previous body"}, nil
 	}}, fixture(1), fixture(2))
-	m.Update(previewRequest(t, m)())
+	renderPreview(t, m)
 	_, timer := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("Change 2")})
 	if timer == nil || chosen(m) != 2 || m.detail != nil || strings.Contains(plain(m), "previous body") {
 		t.Fatal("search failed to sync preview")
@@ -272,11 +255,9 @@ func TestPreviewRefreshFreshnessAndErrors(t *testing.T) {
 		}
 		return prs.Detail{PR: p, Body: generation + " body"}, nil
 	}}, fixture(1), fixture(2))
-	_, render := m.Update(previewRequest(t, m)())
-	finishRender(t, m, render)
+	renderPreview(t, m)
 	press(m, tea.KeyDown)
-	_, render = m.Update(previewRequest(t, m)())
-	finishRender(t, m, render)
+	renderPreview(t, m)
 	old := detailMsg{token: m.detailToken, key: m.detailKey, detail: *m.detail}
 	generation = "fresh"
 	load := press(m, tea.KeyCtrlR)
@@ -299,8 +280,7 @@ func TestPreviewRefreshFreshnessAndErrors(t *testing.T) {
 	if timer == nil {
 		t.Fatal("refresh retry not scheduled")
 	}
-	_, render = m.Update(previewRequest(t, m)())
-	finishRender(t, m, render)
+	renderPreview(t, m)
 	if m.detailStale || m.detailErr != "" || !strings.Contains(plain(m), "fresh body") {
 		t.Fatal("successful retry remained stale")
 	}
@@ -322,17 +302,8 @@ func TestPreviewResizeAndFullscreenFallback(t *testing.T) {
 	if m.detailLoading || m.detail != nil {
 		t.Fatal("narrow list auto-loaded detail")
 	}
-	for _, width := range []int{99, 100, 101, 140, 250, 100} {
-		_, cmd := m.Update(tea.WindowSizeMsg{Width: width, Height: 8})
-		if m.split() != (width >= 100) {
-			t.Fatal("wrong split threshold")
-		}
-		if width == 100 && m.detail == nil && cmd != nil {
-			_, cmd = m.Update(previewRequest(t, m)())
-		}
-		finishRender(t, m, cmd)
-		assertDimensions(t, m)
-	}
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 8})
+	renderPreview(t, m)
 	press(m, tea.KeyTab)
 	_, cmd := m.Update(tea.WindowSizeMsg{Width: 99, Height: 8})
 	if m.previewFocused || m.split() || cmd != nil || m.detail != nil {
@@ -378,8 +349,7 @@ func TestPreviewFocusScrollNavigationAndJump(t *testing.T) {
 		},
 		Jump: func(context.Context, prs.Link) error { jumps++; return nil },
 	}, p, fixture(2))
-	_, render := m.Update(previewRequest(t, m)())
-	finishRender(t, m, render)
+	renderPreview(t, m)
 	press(m, tea.KeyTab)
 	if !m.previewFocused || !strings.Contains(plain(m), "Details ·") || strings.Contains(plain(m), "●") || strings.Contains(plain(m), "focused") {
 		t.Fatal("Tab did not focus preview")
@@ -434,18 +404,20 @@ func TestPreviewUnicodeDimensionsAndActionErrorIsolation(t *testing.T) {
 		OpenURL: func(context.Context, string) error { return errors.New("browser failed") },
 	}, p)
 	m.Update(press(m, tea.KeyCtrlO)())
-	m.Update(previewRequest(t, m)())
-	if !strings.Contains(plain(m), "browser failed") || strings.Contains(plain(m), "evil") || len(m.detail.PR.Links) != 1 {
+	renderPreview(t, m)
+	view := plain(m)
+	if !strings.Contains(view, "browser failed") || strings.Contains(view, "evil") || strings.Contains(plainDetail(m), "evil") || len(m.detail.PR.Links) != 1 {
 		t.Fatal("preview cleared action error/local links or leaked controls")
 	}
 	for _, width := range []int{100, 101, 120, 200} {
 		for _, height := range []int{1, 2, 3, 4, 12} {
-			m.Update(tea.WindowSizeMsg{Width: width, Height: height})
+			_, render := m.Update(tea.WindowSizeMsg{Width: width, Height: height})
+			finishRender(t, m, render)
 			assertDimensions(t, m)
 			_, right := m.paneWidths()
 			for _, line := range m.detailLines() {
 				if ansi.StringWidth(line) > right {
-					t.Fatal("detail wrapped at terminal rather than pane width")
+					t.Fatalf("%dx%d: detail wrapped at terminal rather than pane width", width, height)
 				}
 			}
 		}

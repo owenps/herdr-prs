@@ -24,8 +24,14 @@ type streamHarness struct {
 
 func newStreamHarness(t *testing.T, actions Actions) *streamHarness {
 	t.Helper()
-	h := &streamHarness{m: NewModel(context.Background(), actions), messages: make(chan tea.Msg, 128)}
-	h.m.Update(tea.WindowSizeMsg{Width: 120, Height: 24})
+	m := NewModel(context.Background(), actions)
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 24})
+	return runStreamCommands(t, m)
+}
+
+func runStreamCommands(t *testing.T, m *Model) *streamHarness {
+	t.Helper()
+	h := &streamHarness{m: m, messages: make(chan tea.Msg, 128)}
 	t.Cleanup(func() {
 		h.m.cancel()
 		done := make(chan struct{})
@@ -80,15 +86,43 @@ func (h *streamHarness) until(t *testing.T, ready func() bool) {
 	}
 }
 
-func requireFlag(t *testing.T, flags <-chan bool, want bool) {
+func receive[T any](t *testing.T, ch <-chan T, stalled string) T {
 	t.Helper()
 	select {
-	case got := <-flags:
-		if got != want {
-			t.Fatalf("force=%v, want %v", got, want)
-		}
+	case value := <-ch:
+		return value
 	case <-time.After(time.Second):
-		t.Fatal("backend not called")
+		t.Fatal(stalled)
+		var zero T
+		return zero
+	}
+}
+
+func requireFlag(t *testing.T, flags <-chan bool, want bool) {
+	t.Helper()
+	if got := receive(t, flags, "backend not called"); got != want {
+		t.Fatalf("force=%v, want %v", got, want)
+	}
+}
+
+// A gate lets the test observe an intermediate stage before releasing a provider.
+func awaitGate(ctx context.Context, gate <-chan struct{}) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-gate:
+		return nil
+	}
+}
+
+func relayUpdates[T any](ctx context.Context, updates <-chan T, emit func(T)) error {
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case update := <-updates:
+			emit(update)
+		}
 	}
 }
 
@@ -102,10 +136,8 @@ func TestStreamCachedPreviewBeforeCatalogCompletes(t *testing.T) {
 		LoadStream: func(ctx context.Context, force bool, emit func(prs.CatalogUpdate)) error {
 			loadFlags <- force
 			emit(prs.CatalogUpdate{Catalog: prs.Catalog{PRs: []prs.PullRequest{p, other}, Warnings: []string{"cached metadata"}}, Cached: true})
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-catalogGate:
+			if err := awaitGate(ctx, catalogGate); err != nil {
+				return err
 			}
 			fresh := p
 			fresh.Unresolved = 1
@@ -117,10 +149,8 @@ func TestStreamCachedPreviewBeforeCatalogCompletes(t *testing.T) {
 			old := selected
 			old.Repository, old.Number, old.Unresolved = "wrong/repository", 999, 1
 			emit(prs.DetailUpdate{Detail: prs.Detail{PR: old, Body: "cached body"}, Cached: true})
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-detailGate:
+			if err := awaitGate(ctx, detailGate); err != nil {
+				return err
 			}
 			selected.Unresolved = 1
 			emit(prs.DetailUpdate{Detail: prs.Detail{PR: selected, Body: "fresh body"}})
@@ -166,10 +196,8 @@ func TestStreamForceBothTTLsAndUnchangedCatalogDoesNotCancelDetail(t *testing.T)
 			loadFlags <- force
 			emit(prs.CatalogUpdate{Catalog: prs.Catalog{PRs: []prs.PullRequest{p}}, Cached: force})
 			if force {
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				case <-catalogGate:
+				if err := awaitGate(ctx, catalogGate); err != nil {
+					return err
 				}
 			}
 			emit(prs.CatalogUpdate{Catalog: prs.Catalog{PRs: []prs.PullRequest{p}}})
@@ -180,10 +208,8 @@ func TestStreamForceBothTTLsAndUnchangedCatalogDoesNotCancelDetail(t *testing.T)
 			detailFlags <- force
 			emit(prs.DetailUpdate{Detail: prs.Detail{PR: selected, Body: "TTL body"}, Cached: force})
 			if force {
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				case <-detailGate:
+				if err := awaitGate(ctx, detailGate); err != nil {
+					return err
 				}
 				emit(prs.DetailUpdate{Detail: prs.Detail{PR: selected, Body: "forced body"}})
 			}
@@ -222,14 +248,7 @@ func TestStreamSelectionPreservedAcrossStagesAndFreshness(t *testing.T) {
 	h := newStreamHarness(t, Actions{
 		LoadStream: func(ctx context.Context, _ bool, emit func(prs.CatalogUpdate)) error {
 			emit(prs.CatalogUpdate{Cached: true})
-			for {
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				case update := <-updates:
-					emit(update)
-				}
-			}
+			return relayUpdates(ctx, updates, emit)
 		},
 		Detail: func(_ context.Context, p prs.PullRequest) (prs.Detail, error) {
 			calls.Add(1)
@@ -277,19 +296,15 @@ func TestStreamErrorsRetainSnapshotsAndSeparateStaleState(t *testing.T) {
 	h := newStreamHarness(t, Actions{
 		LoadStream: func(ctx context.Context, _ bool, emit func(prs.CatalogUpdate)) error {
 			emit(prs.CatalogUpdate{Catalog: prs.Catalog{PRs: []prs.PullRequest{p}}, Cached: true})
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-catalogGate:
+			if err := awaitGate(ctx, catalogGate); err != nil {
+				return err
 			}
 			return errors.New("catalog offline")
 		},
 		DetailStream: func(ctx context.Context, p prs.PullRequest, _ bool, emit func(prs.DetailUpdate)) error {
 			emit(prs.DetailUpdate{Detail: prs.Detail{PR: p, Body: "retained body"}, Cached: true})
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-detailGate:
+			if err := awaitGate(ctx, detailGate); err != nil {
+				return err
 			}
 			return errors.New("detail offline")
 		},
@@ -387,12 +402,8 @@ func TestStreamCancellationGenerationRaces(t *testing.T) {
 	if h.m.detail.Body != body || h.m.detailErr != "" || !h.m.detailLoading || len(h.m.detailCache) != 0 {
 		t.Fatal("same-key superseded generation accepted")
 	}
-	for i := 0; i < 2; i++ {
-		select {
-		case <-cancelled:
-		case <-time.After(time.Second):
-			t.Fatal("old request not canceled")
-		}
+	for range 2 {
+		receive(t, cancelled, "old request not canceled")
 	}
 	// Fullscreen reuses the current receiver; only explicit refresh retries.
 	token := h.m.detailToken
@@ -402,25 +413,13 @@ func TestStreamCancellationGenerationRaces(t *testing.T) {
 	}
 	h.deliver(tea.KeyMsg{Type: tea.KeyCtrlR})
 	h.until(t, func() bool { return calls.Load() == 4 })
-	select {
-	case <-cancelled:
-	case <-time.After(time.Second):
-		t.Fatal("explicit refresh did not cancel receiver")
-	}
+	receive(t, cancelled, "explicit refresh did not cancel receiver")
 	// Assert cancellation before quit, which would otherwise mask a leak.
 	h.deliver(tea.KeyMsg{Type: tea.KeyEsc})
-	select {
-	case <-cancelled:
-	case <-time.After(time.Second):
-		t.Fatal("back did not cancel fullscreen receiver")
-	}
+	receive(t, cancelled, "back did not cancel fullscreen receiver")
 	h.until(t, func() bool { return calls.Load() == 5 && h.m.detail != nil })
 	h.deliver(tea.WindowSizeMsg{Width: 80, Height: 24})
-	select {
-	case <-cancelled:
-	case <-time.After(time.Second):
-		t.Fatal("hidden preview did not cancel receiver")
-	}
+	receive(t, cancelled, "hidden preview did not cancel receiver")
 	if h.m.detail != nil || strings.Contains(plain(h.m), "cached-") || h.m.ctx.Err() != nil {
 		t.Fatal("hidden preview retained body or cancelled the whole popup")
 	}
@@ -440,27 +439,14 @@ func TestStreamSupersededCatalogDoesNotMutateModel(t *testing.T) {
 		return errors.New("late failure")
 	}})
 	t.Cleanup(m.cancel)
-	results := make(chan tea.Msg, 2)
+	h := runStreamCommands(t, m)
 	old := m.load(false)
 	token := m.loadToken
-	go func() { results <- old() }()
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		t.Fatal("catalog command did not start")
-	}
+	h.start(old)
+	receive(t, started, "catalog command did not start")
 	fresh := m.load(true)
-	select {
-	case <-cancelled:
-	case <-time.After(time.Second):
-		t.Fatal("catalog not canceled")
-	}
-	select {
-	case msg := <-results:
-		m.Update(msg)
-	case <-time.After(time.Second):
-		t.Fatal("cancelled catalog receiver did not return")
-	}
+	receive(t, cancelled, "catalog not canceled")
+	m.Update(receive(t, h.messages, "cancelled catalog receiver did not return"))
 	m.Update(catalogUpdateMsg{token: token, update: prs.CatalogUpdate{Catalog: prs.Catalog{PRs: []prs.PullRequest{fixture(99)}}}})
 	m.Update(loadMsg{token: token, completeOnly: true, err: errors.New("late error")})
 	if !m.loading || len(m.rows) != 0 || m.err != "" {

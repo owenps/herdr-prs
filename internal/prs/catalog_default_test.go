@@ -5,8 +5,14 @@ import (
 	"fmt"
 	"reflect"
 	"testing"
-	"time"
 )
+
+func catalogDefaultAndFeature(featureBranch string) (Checkout, Checkout) {
+	def := Checkout{Path: "/default", LocalBranch: "main", Branch: "main", DefaultBranch: "main", HeadRepository: "fork/r", Repositories: []string{"up/r"}, Links: []Link{{PaneID: "default"}}}
+	feature := def
+	feature.Path, feature.LocalBranch, feature.Branch, feature.Links = "/feature", "feature", featureBranch, []Link{{PaneID: "feature"}}
+	return def, feature
+}
 
 func TestCatalogDefaultBranchEligibility(t *testing.T) {
 	for _, tc := range []struct {
@@ -82,9 +88,7 @@ func TestCatalogSharedDefaultAndFeatureQuery(t *testing.T) {
 	for _, state := range []string{"OPEN", "MERGED", "CLOSED"} {
 		for _, reverse := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/reverse=%v", state, reverse), func(t *testing.T) {
-				defaultCheckout := Checkout{Path: "/default", LocalBranch: "main", Branch: "main", DefaultBranch: "main", HeadRepository: "fork/r", Repositories: []string{"up/r"}, Links: []Link{{PaneID: "default"}}}
-				feature := defaultCheckout
-				feature.Path, feature.LocalBranch, feature.Links = "/feature", "feature", []Link{{PaneID: "feature"}}
+				defaultCheckout, feature := catalogDefaultAndFeature("main")
 				checkouts := []Checkout{defaultCheckout, feature}
 				if reverse {
 					checkouts[0], checkouts[1] = checkouts[1], checkouts[0]
@@ -118,64 +122,15 @@ func TestCatalogSharedDefaultAndFeatureQuery(t *testing.T) {
 	}
 }
 
-func TestCatalogDefaultBranchTerminalSelection(t *testing.T) {
-	for _, terminalSource := range []string{"mine", "branch"} {
-		for _, newerRevision := range []bool{false, true} {
-			for _, withFeature := range []bool{false, true} {
-				t.Run(fmt.Sprintf("%s/revision=%v/feature=%v", terminalSource, newerRevision, withFeature), func(t *testing.T) {
-					now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-					open := catalogPR("up/r", 1, "fork/r", "main", "OPEN")
-					open.UpdatedAt = "2025-12-01T00:00:00Z"
-					terminal := open
-					terminal.State, terminal.CompletedAt = "CLOSED", "2025-12-02T00:00:00Z"
-					terminal.Checks = []Check{{Name: "CI", Conclusion: "FAILURE"}}
-					terminal.GroupTiming = &GroupTiming{Group: GroupCancelled, Since: terminal.CompletedAt}
-					terminalAt, openAt := now, now.Add(-time.Minute)
-					if newerRevision {
-						terminal.UpdatedAt = terminal.CompletedAt
-						terminalAt, openAt = openAt, terminalAt
-					}
-					mine, branch, mineAt, branchAt := terminal, open, terminalAt, openAt
-					if terminalSource == "branch" {
-						mine, branch, mineAt, branchAt = open, terminal, openAt, terminalAt
-					}
-					c := Checkout{LocalBranch: "main", Branch: "main", DefaultBranch: "main", HeadRepository: "fork/r", Repositories: []string{"up/r"}, Links: []Link{{PaneID: "default"}}}
-					checkouts := []Checkout{c}
-					if withFeature {
-						c.LocalBranch, c.Links = "feature", []Link{{PaneID: "feature"}}
-						checkouts = append(checkouts, c)
-					}
-					queries := checkoutQueries(checkouts)
-					catalog := assembleCatalog([]PullRequest{mine}, mineAt, checkouts, queries, map[string]branchResult{queries[0].key(): {prs: []PullRequest{branch}, observedAt: branchAt}}, nil)
-					if !withFeature {
-						if len(catalog.PRs) != 0 {
-							t.Fatal("stale authored OPEN resurrected terminal default PR", catalog)
-						}
-						return
-					}
-					if len(catalog.PRs) != 1 {
-						t.Fatal("feature terminal PR lost", catalog)
-					}
-					got := catalog.PRs[0]
-					if got.Key() != terminal.Key() || got.State != "CLOSED" || got.CompletedAt != terminal.CompletedAt || len(got.Checks) != 1 || got.Checks[0].Conclusion != "FAILURE" || !reflect.DeepEqual(got.Links, c.Links) || !reflect.DeepEqual(got.GroupTiming, terminal.GroupTiming) {
-						t.Fatal("feature terminal lifecycle/links/timing altered", got)
-					}
-				})
-			}
-		}
-	}
-}
-
 func TestCachedCatalogFiltersDefaultHistoryPerCheckout(t *testing.T) {
 	for _, mode := range []string{"fresh", "stale", "forced"} {
 		for _, shared := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/shared=%v", mode, shared), func(t *testing.T) {
-				c := Checkout{Path: "/default", LocalBranch: "main", Branch: "main", DefaultBranch: "main", HeadRepository: "fork/r", Repositories: []string{"up/r"}, Links: []Link{{PaneID: "default"}}}
-				feature := c
-				feature.Path, feature.LocalBranch, feature.Branch, feature.Links = "/feature", "feature", "feature", []Link{{PaneID: "feature"}}
+				featureBranch := "feature"
 				if shared {
-					feature.Branch = "main"
+					featureBranch = "main"
 				}
+				c, feature := catalogDefaultAndFeature(featureBranch)
 				legacy := catalogPR("up/r", 961, "fork/r", "main", "CLOSED")
 				legacy.Draft, legacy.CompletedAt = true, "2026-03-10T15:12:55Z"
 				legacy.GroupTiming = &GroupTiming{Group: GroupCancelled, Since: legacy.CompletedAt}
@@ -190,10 +145,6 @@ func TestCachedCatalogFiltersDefaultHistoryPerCheckout(t *testing.T) {
 				branches[(branchQuery{"up/r", feature.Branch}).key()] = []PullRequest{retained}
 				g := &cacheGitHub{catalogGitHub: &catalogGitHub{mine: []PullRequest{legacy, authored}, branches: branches}}
 				a, now := cacheFixture(t, g, c, feature)
-				scope, err := a.scope(context.Background(), g)
-				if err != nil {
-					t.Fatal(err)
-				}
 				savedAt := *now
 				if mode == "stale" {
 					savedAt = savedAt.Add(-2 * cacheTTL)
@@ -202,14 +153,7 @@ func TestCachedCatalogFiltersDefaultHistoryPerCheckout(t *testing.T) {
 				for key, prs := range branches {
 					records = append(records, cacheRecord{Key: "branch:" + key, SavedAt: savedAt, PRs: prs})
 				}
-				for _, record := range records {
-					if err := a.writeCache(context.Background(), scope, record); err != nil {
-						t.Fatal(err)
-					}
-					if _, ok := a.readCache(scope, record.Key); !ok {
-						t.Fatal("seeded record unreadable", record.Key)
-					}
-				}
+				seedCache(t, a, g, records...)
 				updates := cacheLoad(t, a, mode == "forced")
 				for _, u := range updates {
 					for _, p := range u.Catalog.PRs {

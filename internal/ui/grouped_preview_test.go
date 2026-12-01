@@ -49,8 +49,7 @@ func filteredMigrationModel(t *testing.T, survivor, scope string) (*Model, prs.P
 	for i := 0; i < len(m.rows) && chosen(m) != p.Number; i++ {
 		press(m, tea.KeyDown)
 	}
-	_, render := m.Update(previewRequest(t, m)())
-	finishRender(t, m, render)
+	renderPreview(t, m)
 	if selected, _ := m.selected(); selected.Key() != p.Key() || !strings.Contains(plain(m), "OLD PROSE") {
 		t.Fatal("test did not select/render draft")
 	}
@@ -119,15 +118,12 @@ func TestFilteredLiveGroupMigrationSyncsPreviewAndRejectsLateReplies(t *testing.
 						t.Fatal("late old reply interrupted replacement preview/cache")
 					}
 				}
+				wantCalls := 1
 				if survivor == "draft" {
-					_, render = m.Update(previewRequest(t, m)())
-					finishRender(t, m, render)
+					renderPreview(t, m)
 					if m.detail.PR.Key() != next.Key() || !strings.Contains(plain(m), "NEW PREVIEW") || m.detailLoading {
 						t.Fatal("replacement detail did not render")
 					}
-				}
-				wantCalls := 1
-				if survivor == "draft" {
 					wantCalls++
 				}
 				if *calls != wantCalls {

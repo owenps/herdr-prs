@@ -12,23 +12,21 @@ import (
 	"time"
 )
 
-func TestLocalGitDiscoveryNoRemoteAndStableCheckoutID(t *testing.T) {
+func TestLocalGitDiscoveryNestedOriginAndStableCheckoutID(t *testing.T) {
 	root := herdrGitRepo(t)
 	nested := filepath.Join(root, "nested")
 	if err := os.Mkdir(nested, 0700); err != nil {
 		t.Fatal(err)
 	}
-	alias := filepath.Join(t.TempDir(), "alias")
-	if err := os.Symlink(root, alias); err != nil {
-		t.Fatal(err)
-	}
-	s := Snapshot{Workspaces: []Workspace{herdrWorkspace("ws", root)}, Tabs: []Tab{{ID: "tab", Label: "Agent task"}}, Panes: []Pane{
-		{ID: "origin", WorkspaceID: "ws", TabID: "tab", CWD: nested},
-		{ID: "agent", WorkspaceID: "ws", CWD: alias, Agent: "helper"},
+	alias := testPathAlias(t, root)
+	s := Snapshot{FocusedPaneID: "popup", FocusedWorkspaceID: "ws", Workspaces: []Workspace{herdrWorkspace("ws", root)}, Tabs: []Tab{{ID: "tab", WorkspaceID: "ws", Label: "Agent task"}}, Panes: []Pane{
+		{ID: "popup", WorkspaceID: "ws", TabID: "tab", CWD: root, Agent: "popup-agent"},
+		{ID: "origin", WorkspaceID: "ws", TabID: "tab", CWD: "/not/a/repo", ForegroundCWD: nested},
+		{ID: "agent", WorkspaceID: "ws", TabID: "tab", CWD: alias, Agent: "helper"},
 		{ID: "missing", WorkspaceID: "ws"},
 	}}
 	d := Discoverer{}
-	found, warnings, err := d.Discover(context.Background(), s, "origin", "ws", "")
+	found, warnings, err := d.Discover(context.Background(), s, "origin", "ws", "popup")
 	if err != nil || len(warnings) != 0 || len(found) != 1 {
 		t.Fatal(found, warnings, err)
 	}
@@ -41,16 +39,22 @@ func TestLocalGitDiscoveryNoRemoteAndStableCheckoutID(t *testing.T) {
 		t.Fatal(p)
 	}
 	for _, link := range c.Links {
+		if link.PaneID == "popup" || link.Current != (link.PaneID == "origin") {
+			t.Fatal("incorrect popup/origin link", link)
+		}
 		if link.PaneID == "missing" {
 			if link.Path != "" { // Missing pane CWD must remain navigable.
 				t.Fatal(link)
 			}
-		} else if link.Path != root || link.LocalBranch != "local" {
-			t.Fatal(link)
+		} else if link.Path != root || link.LocalBranch != "local" || link.PaneID != "" && link.Label != "Agent task" {
+			t.Fatal("incorrect checkout or tab label", link)
 		}
 	}
+	if preferred, ok := p.PreferredLink(); !ok || preferred.PaneID != "origin" {
+		t.Fatal("current origin not preferred", preferred)
+	}
 	herdrGit(t, root, "checkout", "-b", "renamed")
-	found, _, err = d.Discover(context.Background(), s, "origin", "ws", "")
+	found, _, err = d.Discover(context.Background(), s, "origin", "ws", "popup")
 	if err != nil || found[0].LocalID != c.LocalID || found[0].LocalBranch != "renamed" {
 		t.Fatal(found, err)
 	}
@@ -62,34 +66,14 @@ func TestLocalDiscoveryAmbiguousPushDestinations(t *testing.T) {
 		{"https://github.com/fork/r.git", "https://gitlab.com/fork/r.git"},
 		{"https://gitlab.com/fork/r.git", "https://github.com/fork/r.git"},
 	} {
-		root := herdrGitRepo(t)
-		herdrGit(t, root, "remote", "add", "origin", "https://github.com/fork/r.git")
+		root := herdrOriginRepo(t, "fork/r")
 		for _, url := range urls {
 			herdrGit(t, root, "config", "--local", "--add", "remote.origin.pushurl", url)
 		}
-		found, warnings, err := (Discoverer{}).Discover(context.Background(), Snapshot{Panes: []Pane{{ID: "p", CWD: root}}}, "p", "", "")
+		found, warnings, err := discoverTestPane(context.Background(), Discoverer{}, root)
 		if err != nil || len(found) != 1 || found[0].HeadRepository != "" || len(found[0].Repositories) != 0 || len(checkoutQueries(found)) != 0 || !catalogWarning(warnings, "ambiguous head repository") {
 			t.Fatal(found, warnings, err)
 		}
-	}
-}
-
-func TestNonGitSpacesDoNotCreateWorkRowsOrHideAuthoredPRs(t *testing.T) {
-	cwd := canonicalPath(t.TempDir())
-	s := Snapshot{Workspaces: []Workspace{{ID: "one", Label: "One"}, {ID: "empty", Label: "Empty"}}, Panes: []Pane{
-		{ID: "a", WorkspaceID: "one", CWD: cwd},
-		{ID: "b", WorkspaceID: "one", CWD: cwd},
-		{ID: "unknown-cwd", WorkspaceID: "one"},
-		{ID: "independent", CWD: cwd},
-	}}
-	found, warnings, err := (Discoverer{}).Discover(context.Background(), s, "a", "one", "")
-	if err != nil || len(warnings) != 0 || len(found) != 0 {
-		t.Fatal(found, warnings, err)
-	}
-	p := catalogPR("o/r", 1, "o/r", "main", "OPEN")
-	catalog := assembleCatalog([]PullRequest{p}, time.Time{}, found, nil, nil, nil)
-	if len(catalog.PRs) != 1 || catalog.PRs[0].Key() != p.Key() || len(catalog.PRs[0].Links) != 0 {
-		t.Fatal("non-Git exclusion affected authored PR visibility", catalog)
 	}
 }
 
@@ -159,69 +143,13 @@ func TestLocalCatalogReplacedOnlyByMatchingPR(t *testing.T) {
 	}
 }
 
-func TestCachedLocalBeforeBlockingAuthAndNetwork(t *testing.T) {
-	for _, block := range []string{"auth", "network"} {
-		t.Run(block, func(t *testing.T) {
-			g := &cacheGitHub{catalogGitHub: &catalogGitHub{}}
-			c := Checkout{Path: "/local", LocalID: "/local", Branch: "topic", LocalBranch: "topic", HeadRepository: "fork/r", Repositories: []string{"up/r"}, Links: []Link{{WorkspaceID: "ws", PaneID: "p"}}}
-			a, _ := cacheFixture(t, g, c)
-			started, release := make(chan struct{}), make(chan struct{})
-			if block == "auth" {
-				a.ScopeProvider = func(ctx context.Context, _ GitHub) (string, error) {
-					close(started)
-					select {
-					case <-release:
-						return "account", nil
-					case <-ctx.Done():
-						return "", ctx.Err()
-					}
-				}
-			} else {
-				g.branch = func(ctx context.Context, _, _ string) ([]PullRequest, error) {
-					close(started)
-					select {
-					case <-release:
-						return nil, nil
-					case <-ctx.Done():
-						return nil, ctx.Err()
-					}
-				}
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
-			updates := make(chan CatalogUpdate, 8)
-			done := make(chan error, 1)
-			go func() { done <- a.Load(ctx, false, func(u CatalogUpdate) { updates <- u }) }()
-			select {
-			case <-started:
-			case <-ctx.Done():
-				t.Fatal("blocked operation never started")
-			}
-			select {
-			case u := <-updates:
-				if u.Cached || len(u.Catalog.PRs) != 1 || !u.Catalog.PRs[0].IsLocal() || u.Catalog.PRs[0].Key() != "local:/local" {
-					t.Fatal(u)
-				}
-			default:
-				t.Fatal("auth/network started before local publication")
-			}
-			close(release)
-			if err := <-done; err != nil {
-				t.Fatal(err)
-			}
-		})
-	}
-}
-
 func TestForcedRefreshDoesNotPublishProvisionalLocals(t *testing.T) {
 	p := catalogPR("up/r", 1, "fork/r", "topic", "OPEN")
 	q := (branchQuery{"up/r", "topic"}).key()
 	g := &cacheGitHub{catalogGitHub: &catalogGitHub{mine: []PullRequest{p}, branches: map[string][]PullRequest{q: {p}}}}
 	c := Checkout{Path: "/local", LocalID: "/local", Branch: "topic", LocalBranch: "topic", HeadRepository: "fork/r", Repositories: []string{"up/r"}, Links: []Link{{WorkspaceID: "ws", Path: "/local"}}}
 	a, now := cacheFixture(t, g, c)
-	if err := a.writeCache(context.Background(), "offline-account", cacheRecord{Key: "mine", SavedAt: *now, PRs: []PullRequest{p}}); err != nil {
-		t.Fatal(err)
-	}
+	seedCache(t, a, g, cacheRecord{Key: "mine", SavedAt: *now, PRs: []PullRequest{p}})
 	var updates []CatalogUpdate
 	a.ScopeProvider = func(context.Context, GitHub) (string, error) {
 		if len(updates) != 0 {

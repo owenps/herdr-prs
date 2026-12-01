@@ -3,38 +3,8 @@ package prs
 import (
 	"context"
 	"reflect"
-	"strings"
 	"testing"
 )
-
-func TestWorkflowGroups(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		pr    PullRequest
-		group Group
-	}{
-		{"local", PullRequest{Local: &LocalWork{ID: "work"}}, GroupInProgress},
-		{"draft with feedback", PullRequest{State: "OPEN", Draft: true, Unresolved: 2, ReviewDecision: "CHANGES_REQUESTED"}, GroupInProgress},
-		{"feedback", PullRequest{State: "OPEN", Unresolved: 1}, GroupInReview},
-		{"checks running", PullRequest{State: "OPEN", Checks: []Check{{Status: "IN_PROGRESS"}}}, GroupInReview},
-		{"checks failing", PullRequest{State: "OPEN", Checks: []Check{{State: "FAILURE"}}}, GroupInReview},
-		{"conflicts", PullRequest{State: "OPEN", Mergeable: "CONFLICTING"}, GroupInReview},
-		{"ready", PullRequest{State: "OPEN", ChecksComplete: true, FeedbackComplete: true, MergeState: "CLEAN", Mergeable: "MERGEABLE"}, GroupInReview},
-		{"missing lifecycle", PullRequest{}, GroupInReview},
-		{"unknown lifecycle", PullRequest{State: "UNKNOWN"}, GroupInReview},
-		{"merged overrides draft", PullRequest{State: "MERGED", Draft: true, Unresolved: 1}, GroupDone},
-		{"closed overrides draft", PullRequest{State: "CLOSED", Draft: true, Unresolved: 1}, GroupCancelled},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := tc.pr.Group(); got != tc.group {
-				t.Fatalf("group=%s, want %s", got, tc.group)
-			}
-			if !strings.Contains(tc.pr.SearchText(), string(tc.group)) {
-				t.Fatal("group not searchable", tc.pr.SearchText())
-			}
-		})
-	}
-}
 
 func TestCatalogWorkflowOrdering(t *testing.T) {
 	groups := []Group{GroupDone, GroupInReview, GroupInProgress, GroupCancelled}

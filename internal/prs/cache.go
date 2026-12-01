@@ -101,18 +101,8 @@ func (a *CachedApp) readCache(scope, key string) (cacheRecord, bool) {
 	if scope == "" {
 		return cacheRecord{}, false
 	}
-	path := a.cachePath(scope, key)
-	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > cacheMaxBytes {
-		return cacheRecord{}, false
-	}
-	file, err := os.Open(path)
+	data, err := readCacheFile(a.cachePath(scope, key), cacheMaxBytes, false)
 	if err != nil {
-		return cacheRecord{}, false
-	}
-	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, cacheMaxBytes+1))
-	if err != nil || len(data) > cacheMaxBytes {
 		return cacheRecord{}, false
 	}
 	var record cacheRecord
@@ -167,23 +157,45 @@ func (a *CachedApp) writeCache(ctx context.Context, scope string, record cacheRe
 			return err
 		}
 	}
-	file, err := os.CreateTemp(dir, ".cache-*")
+	return publishCacheFile(ctx, a.cachePath(scope, record.Key), data, os.Rename)
+}
+
+func readCacheFile(path string, limit int64, private bool) ([]byte, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > limit || (private && info.Mode().Perm() != 0600) {
+		return nil, errors.New("invalid cache file")
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, limit+1))
+	if int64(len(data)) > limit {
+		return nil, errors.New("cache file exceeded size limit")
+	}
+	return data, err
+}
+
+// Prepare a private file in the destination directory before committing it.
+// The caller chooses replacement (Rename) or first-writer-wins (Link).
+func publishCacheFile(ctx context.Context, path string, data []byte, commit func(string, string) error) error {
+	file, err := os.CreateTemp(filepath.Dir(path), ".cache-*")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(file.Name())
-	if _, err = file.Write(data); err == nil {
-		err = file.Close()
-	} else {
-		file.Close()
-	}
-	if err != nil {
-		return err
+	_, writeErr := file.Write(data)
+	if err := file.Close(); writeErr != nil || err != nil {
+		return errors.Join(writeErr, err)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return os.Rename(file.Name(), a.cachePath(scope, record.Key))
+	return commit(file.Name(), path)
 }
 
 func remotePRs(prs []PullRequest) []PullRequest {

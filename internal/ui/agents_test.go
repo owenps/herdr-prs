@@ -262,8 +262,7 @@ func TestAgentFilteredSelectionSyncsPreviewAndReusesCachedProse(t *testing.T) {
 					t.Fatal("uncached replacement failed to debounce automatically")
 				}
 				// Execute the returned batch, not an assumed command index.
-				h := &streamHarness{m: m, messages: make(chan tea.Msg, 128)}
-				t.Cleanup(func() { m.cancel(); h.wg.Wait() })
+				h := runStreamCommands(t, m)
 				h.start(follow)
 				h.until(t, func() bool { return m.detail != nil && len(m.renderPending) == 0 })
 				if m.detail.PR.Key() != next.Key() || !strings.Contains(plain(m), "SECOND PROSE") || m.detailLoading || calls != beforeCalls+1 || loads != 1 {
@@ -288,7 +287,6 @@ func TestAgentFilteredSelectionSyncsPreviewAndReusesCachedProse(t *testing.T) {
 func TestAgentFilteredSelectionCancelsInflightPreview(t *testing.T) {
 	p, next, snapshot := agentPreviewPair()
 	started := make(chan context.Context, 1)
-	results := make(chan tea.Msg, 1)
 	var calls atomic.Int32
 	m := wideModel(t, Actions{AgentSnapshot: fakeAgentSnapshot, Detail: func(ctx context.Context, row prs.PullRequest) (prs.Detail, error) {
 		calls.Add(1)
@@ -305,14 +303,9 @@ func TestAgentFilteredSelectionCancelsInflightPreview(t *testing.T) {
 	if m.detail != nil || m.detailToken != token || m.renderEpoch != epoch || !m.detailDebouncing || calls.Load() != 0 {
 		t.Fatal("metadata-only snapshot restarted pending debounce")
 	}
-	request := previewRequest(t, m)
-	go func() { results <- request() }()
-	var ctx context.Context
-	select {
-	case ctx = <-started:
-	case <-time.After(time.Second):
-		t.Fatal("first preview did not start")
-	}
+	h := runStreamCommands(t, m)
+	h.start(previewRequest(t, m))
+	ctx := receive(t, started, "first preview did not start")
 	token = m.detailToken
 	acceptAgents(t, m, snapshot, nil)
 	if ctx.Err() != nil || m.detailToken != token || m.renderEpoch != epoch || !m.detailLoading || m.detailDebouncing || calls.Load() != 1 {
@@ -320,23 +313,13 @@ func TestAgentFilteredSelectionCancelsInflightPreview(t *testing.T) {
 	}
 	snapshot.Panes = snapshot.Panes[1:]
 	acceptAgents(t, m, snapshot, nil)
-	select {
-	case <-ctx.Done():
-	case <-time.After(time.Second):
-		t.Fatal("filtered selection change did not cancel old request")
-	}
-	var late tea.Msg
-	select {
-	case late = <-results:
-	case <-time.After(time.Second):
-		t.Fatal("canceled request did not return")
-	}
+	receive(t, ctx.Done(), "filtered selection change did not cancel old request")
+	late := receive(t, h.messages, "canceled request did not return")
 	m.Update(late)
 	if m.detail != nil || !m.detailDebouncing || m.detailKey != next.Key() || len(m.detailCache) != 0 {
 		t.Fatal("canceled response was accepted before replacement debounce")
 	}
-	_, render := m.Update(previewRequest(t, m)())
-	finishRender(t, m, render)
+	renderPreview(t, m)
 	m.Update(late)
 	if m.detail.PR.Key() != next.Key() || !strings.Contains(plain(m), "SECOND PROSE") || len(m.detailCache) != 1 || calls.Load() != 2 {
 		t.Fatal("canceled response disturbed replacement preview/cache")

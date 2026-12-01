@@ -10,7 +10,7 @@ import (
 func cloneCatalog(c prs.Catalog) prs.Catalog {
 	out := prs.Catalog{PRs: make([]prs.PullRequest, len(c.PRs)), Warnings: append([]string(nil), c.Warnings...)}
 	for i, p := range c.PRs {
-		out.PRs[i] = cloneRenderDetail(prs.Detail{PR: p}).PR
+		out.PRs[i] = clonePullRequest(p)
 	}
 	return out
 }
@@ -31,11 +31,11 @@ func displayWarnings(warnings []string) []string {
 }
 
 func repositoryName(repository string) string {
-	_, name, ok := strings.Cut(singleLine(repository), "/")
-	if ok {
+	repository = singleLine(repository)
+	if _, name, ok := strings.Cut(repository, "/"); ok {
 		return name
 	}
-	return singleLine(repository)
+	return repository
 }
 
 func (m *Model) applyCatalog(update prs.CatalogUpdate) tea.Cmd {
@@ -106,7 +106,8 @@ func linkedReplacement(selected prs.PullRequest, rows []prs.PullRequest) (prs.Pu
 
 func (m *Model) syncActiveDetail() tea.Cmd {
 	// Keep catalog metadata authoritative even when prose/version is unchanged.
-	if p, ok := m.detailPR(); ok && m.detail != nil {
+	p, ok := m.detailPR()
+	if ok && m.detail != nil {
 		d := *m.detail
 		d.PR = p
 		m.detail = &d
@@ -114,7 +115,6 @@ func (m *Model) syncActiveDetail() tea.Cmd {
 	if !m.inDetail {
 		return m.syncPreview(false)
 	}
-	p, ok := m.detailPR()
 	if !ok {
 		key := m.detailKey
 		m.clearDetail()
@@ -122,7 +122,7 @@ func (m *Model) syncActiveDetail() tea.Cmd {
 		m.detailErr = "Item no longer in catalog; Esc to return"
 		return nil
 	}
-	if m.detailKey == p.Key() && m.detailVersion == version(p) {
+	if m.detailVersion == version(p) {
 		return m.renderDetail()
 	}
 	return m.fetchDetail(p)

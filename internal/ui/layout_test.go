@@ -18,13 +18,19 @@ func TestGlobalChromeAndTwoThirdsLayout(t *testing.T) {
 	m := modelWith(t, Actions{Detail: func(_ context.Context, p prs.PullRequest) (prs.Detail, error) {
 		return prs.Detail{PR: p, Body: "# Markdown heading\n\n**bold** prose"}, nil
 	}}, p)
-	for _, width := range []int{80, 99, 100, 101, 120, 200} {
+	for _, width := range []int{80, 99, 100, 101, 120, 140, 200, 250, 100} {
 		t.Run(fmt.Sprint(width), func(t *testing.T) {
-			m.Update(tea.WindowSizeMsg{Width: width, Height: 12})
-			if m.split() && m.detail == nil {
-				_, render := m.Update(previewRequest(t, m)())
-				finishRender(t, m, render)
+			_, cmd := m.Update(tea.WindowSizeMsg{Width: width, Height: 8})
+			if m.split() != (width >= 100) {
+				t.Fatal("wrong split threshold")
 			}
+			if m.split() && m.detail == nil {
+				renderPreview(t, m)
+			} else {
+				finishRender(t, m, cmd)
+			}
+			assertDimensions(t, m)
+			m.Update(tea.WindowSizeMsg{Width: width, Height: 12})
 			assertDimensions(t, m)
 			view := plain(m)
 			lines := strings.Split(view, "\n")
